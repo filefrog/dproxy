@@ -15,6 +15,8 @@ http_port=${DPROXY_HTTP_PORT:-80}
 https_port=${DPROXY_HTTPS_PORT:-443}
 network=${DPROXY_NETWORK:-host}
 ipv6=${DPROXY_IPV6:-on}
+certs_dir=${DPROXY_CERTS_DIR:-}
+default_cert=${DPROXY_DEFAULT_CERT:-}
 
 if [ -n "${DPROXY_BACKEND_HOST:-}" ]; then
   backend_host=$DPROXY_BACKEND_HOST
@@ -55,7 +57,8 @@ The following commands are understood:
 
   status   - Show current status: routes, cert, config, event log.
   list, ls - Alias for status.
-  check    - Force an immediate reconfigure (routes update automatically).
+  certs    - Issue/renew all certificates now, then reconfigure routes.
+  check    - Force an immediate route reconfigure.
   dump     - Dump the raw route JSON from running containers.
 
   stop     - Shuts down the dproxy container.
@@ -77,6 +80,8 @@ Environment variables (set before calling start):
   DPROXY_BACKEND_HOST - Upstream host for routed containers
                         (default: 127.0.0.1 for host mode, host.docker.internal for bridge)
   DPROXY_IPV6         - Enable IPv6 listen directives: on (default) or off
+  DPROXY_CERTS_DIR         - Multi-domain mode: path to directory of per-domain cert dirs
+  DPROXY_DEFAULT_CERT      - Default cert dir name for catch-all (multi-domain mode)
   DPROXY_CERT              - Path to TLS certificate (default: ./dproxy.cert)
   DPROXY_KEY               - Path to TLS private key (default: ./dproxy.key)
   DPROXY_ACME_DOMAIN       - Enable ACME; issues *.DOMAIN automatically
@@ -143,7 +148,24 @@ start)
     )
   fi
 
-  if [ -n "${DPROXY_ACME_DOMAIN:-}" ]; then
+  if [ -n "$certs_dir" ] && [ -n "${DPROXY_ACME_DOMAIN:-}" ]; then
+    echo >&2 "DPROXY_CERTS_DIR and DPROXY_ACME_DOMAIN are mutually exclusive — pick one"
+    exit 1
+  fi
+
+  if [ -n "$certs_dir" ]; then
+    if [ ! -d "$certs_dir" ]; then
+      echo >&2 "DPROXY_CERTS_DIR: $certs_dir is not a directory"
+      exit 1
+    fi
+    docker_args+=(
+      -v "$certs_dir:/var/lib/dproxy/certs"
+      -e "CERTS_DIR=/var/lib/dproxy/certs"
+    )
+    [ -n "$default_cert" ] && docker_args+=( -e "DEFAULT_CERT=$default_cert" )
+    [ -n "${DPROXY_ACME_EMAIL:-}" ] && docker_args+=( -e "ACME_EMAIL=$DPROXY_ACME_EMAIL" )
+    [ -n "${DPROXY_ACME_CA:-}"    ] && docker_args+=( -e "ACME_CA=$DPROXY_ACME_CA" )
+  elif [ -n "${DPROXY_ACME_DOMAIN:-}" ]; then
     if [ -z "${DPROXY_ACME_PROVIDER:-}" ]; then
       echo >&2 "DPROXY_ACME_PROVIDER is required when DPROXY_ACME_DOMAIN is set"
       exit 1
@@ -173,6 +195,7 @@ start)
       echo >&2 "TLS cert/key not found: $cert / $key"
       echo >&2 "Set DPROXY_CERT and DPROXY_KEY, or place files at the default paths."
       echo >&2 "Or use DPROXY_ACME_DOMAIN + DPROXY_ACME_PROVIDER for automatic certificates."
+      echo >&2 "Or use DPROXY_CERTS_DIR for multi-domain mode."
       exit 1
     fi
     docker_args+=(
@@ -189,6 +212,10 @@ start)
 
 list|ls|status)
   docker exec $name cat /var/run/dproxy/status
+  ;;
+
+certs)
+  docker exec $name sh -c 'scan-certs && dump-docker | reconfigure-nginx'
   ;;
 
 check)
@@ -216,7 +243,7 @@ logs)
     exec libexec/dproxy-$CMD "$@"
     exit 7
   fi
-  echo >&2 "USAGE: $0 (start|stop|status|check|dump|restart|reload|logs|update|nginx)"
+  echo >&2 "USAGE: $0 (start|stop|status|certs|check|dump|restart|reload|logs|update|nginx)"
   exit 1
   ;;
 esac

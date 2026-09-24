@@ -25,6 +25,9 @@ ACME_CA              = os.getenv('ACME_CA',        'letsencrypt')
 ACME_HOME            = os.getenv('ACME_HOME',      '/var/lib/acme')
 ACME_RENEW_INTERVAL  = int(os.getenv('ACME_RENEW_INTERVAL', str(12 * 3600)))
 
+CERTS_DIR    = os.getenv('CERTS_DIR',    '')
+DEFAULT_CERT = os.getenv('DEFAULT_CERT', '')
+
 STATE_DIR    = os.getenv('STATE_DIR', '/var/run/dproxy')
 STATUS_FILE  = os.path.join(STATE_DIR, 'status')
 EVENTS_FILE  = os.path.join(STATE_DIR, 'events')
@@ -53,17 +56,18 @@ def log_event(msg):
         f.write(f'{_now_str()}  {msg}\n')
 
 
-def _cert_expiry():
-    if not os.path.exists(TLS_CERT):
+def _cert_expiry(path=None):
+    path = path or TLS_CERT
+    if not os.path.exists(path):
         return 'not found'
     try:
         r = subprocess.run(
-            ['openssl', 'x509', '-noout', '-enddate', '-in', TLS_CERT],
+            ['openssl', 'x509', '-noout', '-enddate', '-in', path],
             capture_output=True, text=True, timeout=5,
         )
-        val = r.stdout.strip().split('=', 1)[1]   # notAfter=Sep 23 15:42:01 2026 GMT
-        dt  = datetime.datetime.strptime(val, '%b %d %H:%M:%S %Y %Z')
-        dt  = dt.replace(tzinfo=datetime.timezone.utc)
+        val  = r.stdout.strip().split('=', 1)[1]   # notAfter=Sep 23 15:42:01 2026 GMT
+        dt   = datetime.datetime.strptime(val, '%b %d %H:%M:%S %Y %Z')
+        dt   = dt.replace(tzinfo=datetime.timezone.utc)
         days = (dt - datetime.datetime.now(datetime.timezone.utc)).days
         return f'{dt.strftime("%Y-%m-%d")} ({days} days)'
     except Exception:
@@ -91,11 +95,6 @@ def write_status():
         with open(CONTROL_FILE) as f:
             routes = [l.strip() for l in f if l.strip()]
 
-    if ACME_DOMAIN:
-        tls_mode = f'ACME  (*.{ACME_DOMAIN} via dns_{ACME_PROVIDER})'
-    else:
-        tls_mode = 'manual'
-
     events = []
     if os.path.exists(EVENTS_FILE):
         with open(EVENTS_FILE) as f:
@@ -116,10 +115,35 @@ def write_status():
         f'  HTTPS port:   {HTTPS_PORT}',
         f'  Backend host: {BACKEND_HOST}',
         '',
-        'TLS Certificate',
-        f'  Mode:    {tls_mode}',
-        f'  Path:    {TLS_CERT}',
-        f'  Expires: {_cert_expiry()}',
+    ]
+
+    if CERTS_DIR:
+        cert_entries = []
+        try:
+            for entry in sorted(os.scandir(CERTS_DIR), key=lambda e: e.name):
+                if entry.is_dir() and os.path.isfile(os.path.join(entry.path, 'acme.env')):
+                    cert_file = os.path.join(entry.path, 'wildcard.crt')
+                    cert_entries.append((entry.name, cert_file))
+        except Exception:
+            pass
+        out.append(f'Certificates ({len(cert_entries)})')
+        for domain, cert_file in cert_entries:
+            out.append(f'  {domain:<32}  {_cert_expiry(cert_file)}')
+        if not cert_entries:
+            out.append('  (none)')
+    else:
+        if ACME_DOMAIN:
+            tls_mode = f'ACME  (*.{ACME_DOMAIN} via dns_{ACME_PROVIDER})'
+        else:
+            tls_mode = 'manual'
+        out += [
+            'TLS Certificate',
+            f'  Mode:    {tls_mode}',
+            f'  Path:    {TLS_CERT}',
+            f'  Expires: {_cert_expiry()}',
+        ]
+
+    out += [
         '',
         f'Active Routes ({len(routes)})',
     ]
@@ -273,7 +297,7 @@ def ensure_cert():
 
 
 def run_renewal():
-    """Periodically renew certs. acme.sh handles install and nginx reload via --reloadcmd."""
+    """Single-cert mode: periodically renew via acme.sh --renew-all."""
     while True:
         time.sleep(ACME_RENEW_INTERVAL)
         log('running certificate renewal check')
@@ -290,12 +314,28 @@ def run_renewal():
         write_status()
 
 
+def run_renewal_multicert():
+    """Multi-cert mode: stateless directory scan every renewal interval."""
+    while True:
+        time.sleep(ACME_RENEW_INTERVAL)
+        log('running multi-cert renewal scan')
+        subprocess.run(['scan-certs'])
+        write_status()
+
+
 # --- startup ---
 
 log('starting')
 log_event('started')
 
-if ACME_DOMAIN and ACME_PROVIDER:
+if CERTS_DIR:
+    log(f'multi-cert mode: scanning {CERTS_DIR}')
+    result = subprocess.run(['scan-certs'])
+    if result.returncode != 0:
+        log('warning: one or more certificates failed to issue — check logs')
+        log_event('some certificates failed to issue at startup')
+    threading.Thread(target=run_renewal_multicert, daemon=True).start()
+elif ACME_DOMAIN and ACME_PROVIDER:
     if not ensure_cert():
         log('could not obtain TLS certificate — exiting')
         sys.exit(1)

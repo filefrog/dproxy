@@ -1,0 +1,144 @@
+#!/usr/bin/python3
+"""
+Scan CERTS_DIR for wildcard certificate directories, issuing and renewing
+as needed.  Each subdirectory that contains an acme.env file is treated
+as one domain.  Called on startup, by the renewal timer, and by
+`./dproxy certs`.
+
+Directory layout expected by the caller:
+  CERTS_DIR/
+    example.com/
+      acme.env        # ACME_PROVIDER + provider credentials (required)
+                      # ACME_EMAIL, ACME_CA optional (fall back to globals)
+      acme/           # acme.sh state dir (created automatically)
+      wildcard.crt    # written here after issuance/renewal
+      wildcard.key
+"""
+import datetime
+import os
+import subprocess
+import sys
+
+CERTS_DIR  = os.getenv('CERTS_DIR',  '')
+ACME_EMAIL = os.getenv('ACME_EMAIL', '')
+ACME_CA    = os.getenv('ACME_CA',    'letsencrypt')
+STATE_DIR  = os.getenv('STATE_DIR',  '/var/run/dproxy')
+
+
+def log(msg):
+    print(f'[dproxy/certs] {msg}', flush=True)
+
+
+def log_event(msg):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        ts = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+        with open(os.path.join(STATE_DIR, 'events'), 'a') as f:
+            f.write(f'{ts}  {msg}\n')
+    except Exception:
+        pass
+
+
+def read_env_file(path):
+    env = {}
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            k, v = line.split('=', 1)
+            env[k.strip()] = v.strip()
+    return env
+
+
+def ensure_cert(domain, cert_dir):
+    env_file  = os.path.join(cert_dir, 'acme.env')
+    cert_file = os.path.join(cert_dir, 'wildcard.crt')
+    key_file  = os.path.join(cert_dir, 'wildcard.key')
+    acme_home = os.path.join(cert_dir, 'acme')
+
+    cert_env = read_env_file(env_file)
+    provider = cert_env.get('ACME_PROVIDER', '').strip()
+    if not provider:
+        log(f'{domain}: ACME_PROVIDER not set in acme.env — skipping')
+        return False
+
+    email   = cert_env.get('ACME_EMAIL', ACME_EMAIL)
+    ca      = cert_env.get('ACME_CA',    ACME_CA)
+    run_env = {**os.environ, **cert_env}
+
+    os.makedirs(acme_home, exist_ok=True)
+
+    if not os.path.exists(cert_file):
+        log(f'{domain}: issuing new wildcard certificate via dns_{provider}')
+        cmd = [
+            'acme.sh', '--issue',
+            '--dns', f'dns_{provider}',
+            '-d', f'*.{domain}',
+            '-d', domain,
+            '--home', acme_home,
+            '--server', ca,
+        ]
+        if email:
+            cmd += ['--accountemail', email]
+        result = subprocess.run(cmd, env=run_env)
+        if result.returncode != 0:
+            log(f'{domain}: certificate issuance failed')
+            log_event(f'cert issuance failed for {domain}')
+            return False
+    else:
+        log(f'{domain}: checking renewal')
+        result = subprocess.run([
+            'acme.sh', '--renew',
+            '-d', f'*.{domain}',
+            '--home', acme_home,
+        ], env=run_env, capture_output=True, text=True)
+        # exit 2 = not due for renewal yet
+        if result.returncode not in (0, 2):
+            log(f'{domain}: renewal failed: {result.stderr.strip()}')
+            log_event(f'cert renewal failed for {domain}')
+            return False
+
+    result = subprocess.run([
+        'acme.sh', '--install-cert',
+        '-d', f'*.{domain}',
+        '--home', acme_home,
+        '--cert-file',      cert_file,
+        '--key-file',       key_file,
+        '--fullchain-file', cert_file,
+        '--reloadcmd',      'reload-nginx',
+    ], env=run_env, capture_output=True, text=True)
+
+    if result.returncode != 0 or not os.path.exists(cert_file):
+        log(f'{domain}: cert installation failed: {result.stderr.strip()}')
+        log_event(f'cert installation failed for {domain}')
+        return False
+
+    log(f'{domain}: certificate ready')
+    log_event(f'certificate ready for {domain}')
+    return True
+
+
+def scan():
+    if not CERTS_DIR or not os.path.isdir(CERTS_DIR):
+        log('CERTS_DIR not set or not found — nothing to scan')
+        return False
+
+    ok    = True
+    found = 0
+    for entry in sorted(os.scandir(CERTS_DIR), key=lambda e: e.name):
+        if not entry.is_dir():
+            continue
+        if not os.path.isfile(os.path.join(entry.path, 'acme.env')):
+            continue
+        found += 1
+        if not ensure_cert(entry.name, entry.path):
+            ok = False
+
+    if found == 0:
+        log('no cert directories found (each needs an acme.env file)')
+
+    return ok
+
+
+sys.exit(0 if scan() else 1)

@@ -18,7 +18,15 @@ if [ ! -S /var/run/docker.sock ]; then
 fi
 
 # TLS cert + key
-if [ -n "${ACME_DOMAIN:-}" ]; then
+if [ -n "${CERTS_DIR:-}" ]; then
+	if [ ! -d "$CERTS_DIR" ]; then
+		warn "CERTS_DIR is set but $CERTS_DIR is not a directory"
+		hint "Mount with: -v /path/to/certs:$CERTS_DIR"
+		exit 1
+	fi
+	n=$(find "$CERTS_DIR" -maxdepth 2 -name 'acme.env' 2>/dev/null | wc -l | tr -d ' ')
+	log "Multi-cert mode: $n certificate director$([ "$n" = 1 ] && echo y || echo ies) found in $CERTS_DIR"
+elif [ -n "${ACME_DOMAIN:-}" ]; then
 	if [ -z "${ACME_PROVIDER:-}" ]; then
 		warn "ACME_DOMAIN is set but ACME_PROVIDER is not"
 		hint "Set ACME_PROVIDER to your DNS provider slug (e.g. cf, aws, dgon)"
@@ -32,6 +40,7 @@ else
 		warn "TLS certificate not found at $TLS_CERT"
 		hint "Mount with: -v /path/to/cert.pem:$TLS_CERT:ro"
 		hint "Or set ACME_DOMAIN + ACME_PROVIDER for automatic certificate management"
+		hint "Or set DPROXY_CERTS_DIR for multi-domain mode"
 	fi
 	if [ ! -f "$TLS_KEY" ]; then
 		warn "TLS private key not found at $TLS_KEY"

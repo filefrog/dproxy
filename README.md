@@ -119,6 +119,91 @@ port 80 access and works behind firewalls.
 
    `DPROXY_CERT` / `DPROXY_KEY` are not needed in ACME mode.
 
+Multi-domain certificates (DPROXY_CERTS_DIR)
+--------------------------------------------
+
+When you need to proxy traffic for several unrelated domains — each with its
+own wildcard certificate — use `DPROXY_CERTS_DIR` instead of `DPROXY_ACME_DOMAIN`.
+Each domain gets a subdirectory containing its own ACME credentials and certificate
+files. dproxy issues, renews, and installs all certificates automatically; nginx is
+reloaded only when a cert actually changes.
+
+**Directory layout:**
+
+```
+certs/
+  example.com/
+    acme.env        # ACME_PROVIDER + DNS credentials (required)
+    wildcard.crt    # written here after first issuance
+    wildcard.key
+    acme/           # acme.sh state dir (created automatically)
+  another-domain.net/
+    acme.env
+    wildcard.crt
+    wildcard.key
+    acme/
+```
+
+**`acme.env` format** (one `KEY=value` per line, comments with `#`):
+
+```sh
+ACME_PROVIDER=cf
+CF_Token=your-api-token
+CF_Account_ID=your-account-id
+# Optional overrides:
+# ACME_EMAIL=ops@example.com
+# ACME_CA=letsencrypt
+```
+
+**Starting dproxy in multi-cert mode:**
+
+```sh
+DPROXY_CERTS_DIR=/path/to/certs \
+DPROXY_DEFAULT_CERT=example.com \
+DPROXY_ACME_EMAIL=ops@example.com \
+  ./dproxy start
+```
+
+On startup, dproxy scans the directory and issues any missing certificates before
+nginx accepts traffic. Renewal runs every 12 hours.
+
+**Routing containers to a specific cert:**
+
+Add a `certificate` label whose value is the subdirectory name:
+
+```sh
+docker run -d \
+  --label com.huntprod.docker.route=app.another-domain.net \
+  --label com.huntprod.docker.port=3000 \
+  --label com.huntprod.docker.certificate=another-domain.net \
+  myimage
+```
+
+Routes without a `certificate` label fall back to `DPROXY_DEFAULT_CERT`.
+If neither is set, the route is skipped with a warning until a cert is available.
+
+**Adding a new domain at runtime:**
+
+Create a new subdirectory with an `acme.env` file, then run:
+
+```sh
+./dproxy certs
+```
+
+This triggers an immediate scan + certificate issuance + nginx reconfigure — no
+restart required. You can also wait for the next automatic renewal cycle (≤ 12 h).
+
+**Checking certificate status:**
+
+```sh
+./dproxy status
+```
+
+The output includes an expiry date for every cert directory found.
+
+`DPROXY_CERTS_DIR` and `DPROXY_ACME_DOMAIN` are mutually exclusive — pick one
+mode per dproxy instance.
+
 ### DNS provider reference
 
 For each provider: create `acme.env` with the listed variables, then
@@ -288,6 +373,8 @@ Set these before calling `./dproxy start`:
 | `DPROXY_ACME_PROVIDER` | _(unset)_ | DNS provider slug (e.g. `cf`, `aws`, `dgon`) |
 | `DPROXY_ACME_EMAIL` | _(unset)_ | Account email for expiry notifications |
 | `DPROXY_ACME_CA` | `letsencrypt` | ACME certificate authority |
+| `DPROXY_CERTS_DIR` | _(unset)_ | Multi-domain mode: path to directory of per-domain cert dirs |
+| `DPROXY_DEFAULT_CERT` | _(unset)_ | Default cert dir name used for routes without a `certificate` label |
 | `DPROXY_DOMAIN` | _(unset)_ | Root domain for short-name label expansion |
 | `DPROXY_PREFIX` | `com.huntprod.docker` | Docker label prefix |
 | `DPROXY_IMAGE` | `filefrog/dproxy` | Image to use |
@@ -402,6 +489,7 @@ dproxy commands
 ./dproxy stop     - Stop and remove the container
 ./dproxy restart  - Stop then start
 ./dproxy status   - Show routes, cert info, config, and event log
+./dproxy certs    - Issue/renew all certificates now, then reconfigure routes
 ./dproxy check    - Force an immediate reconfigure
 ./dproxy dump     - Raw route JSON from running containers
 ./dproxy reload   - Send nginx a reload signal
