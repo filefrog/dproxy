@@ -367,6 +367,7 @@ Set these before calling `./dproxy start`:
 | `DPROXY_NETWORK` | `host` | `host` or `bridge` |
 | `DPROXY_BACKEND_HOST` | `127.0.0.1` / `host.docker.internal` | Default upstream host |
 | `DPROXY_IPV6` | `on` | Add `[::]:PORT` listen directives for dual-stack; set to `off` if IPv6 is unavailable |
+| `DPROXY_BIND_ADDR` | _(unset)_ | Bind nginx to this IP only (e.g. `35.1.1.1`). In bridge mode, prefixes Docker `-p` flags. Unset = all interfaces. |
 | `DPROXY_CERT` | `./dproxy.cert` | Path to TLS certificate (manual mode) |
 | `DPROXY_KEY` | `./dproxy.key` | Path to TLS private key (manual mode) |
 | `DPROXY_ACME_DOMAIN` | _(unset)_ | Enable ACME; issues `*.DOMAIN` automatically |
@@ -403,17 +404,39 @@ proxy.
 The `./test` script in this repo does exactly this with a self-signed
 wildcard cert generated on first run.
 
+When you want both instances on ports 80/443 but bound to different IP
+addresses on a multi-homed host, use `DPROXY_BIND_ADDR` instead:
+
+```sh
+# Instance A — public interface
+DPROXY_NAME=dproxy-pub \
+DPROXY_BIND_ADDR=35.1.1.1 \
+DPROXY_PREFIX=pub.docker \
+  ./dproxy start
+
+# Instance B — internal interface
+DPROXY_NAME=dproxy-int \
+DPROXY_BIND_ADDR=10.2.2.2 \
+DPROXY_PREFIX=int.docker \
+  ./dproxy start
+```
+
 Network modes
 -------------
 
 **Host networking (default):** dproxy shares the host network stack.
 Backend containers expose ports with `-p 127.0.0.1:PORT:PORT`; nginx
-reaches them at `127.0.0.1:PORT`. Works on any Linux Docker host.
+reaches them at `127.0.0.1:PORT`. Works on any Linux Docker host. Set
+`DPROXY_BIND_ADDR` to a specific IP when running two instances on the
+same host — each instance binds to its own interface and port conflicts
+are avoided.
 
 **Bridge networking:** set `DPROXY_NETWORK=bridge`. dproxy gets `-p`
 mappings and `--add-host=host.docker.internal:host-gateway`. Backend
 containers must bind to `0.0.0.0` (not loopback) so that
 `host.docker.internal:PORT` is reachable. Useful on Docker Desktop.
+`DPROXY_BIND_ADDR` in bridge mode prefixes the Docker `-p` flags
+(`-p ADDR:PORT:PORT`) rather than the nginx listen directives.
 
 No-route page
 -------------

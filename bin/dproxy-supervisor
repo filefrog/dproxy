@@ -27,6 +27,7 @@ ACME_RENEW_INTERVAL  = int(os.getenv('ACME_RENEW_INTERVAL', str(12 * 3600)))
 
 CERTS_DIR    = os.getenv('CERTS_DIR',    '')
 DEFAULT_CERT = os.getenv('DEFAULT_CERT', '')
+BIND_ADDR    = os.getenv('BIND_ADDR',    '')
 
 STATE_DIR    = os.getenv('STATE_DIR', '/var/run/dproxy')
 STATUS_FILE  = os.path.join(STATE_DIR, 'status')
@@ -114,6 +115,7 @@ def write_status():
         f'  HTTP port:    {HTTP_PORT}',
         f'  HTTPS port:   {HTTPS_PORT}',
         f'  Backend host: {BACKEND_HOST}',
+        *([] if not BIND_ADDR else [f'  Bind address: {BIND_ADDR}']),
         '',
     ]
 
