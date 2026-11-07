@@ -4,6 +4,7 @@
 /acme
 /proxy.defaults
 acme.env
+__pycache__/
 
 # Claude
 /rebuild
