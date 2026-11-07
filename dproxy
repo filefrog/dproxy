@@ -93,6 +93,7 @@ Environment variables (set before calling start):
   DPROXY_ACME_CA           - ACME CA (default: letsencrypt)
   DPROXY_DOMAIN            - Root domain; short route labels expand to name.DOMAIN
   DPROXY_PREFIX            - Docker label prefix (default: com.huntprod.docker)
+  DPROXY_RECONCILE_INTERVAL - Seconds between safety-net route reconciles (default: 60)
   DPROXY_IMAGE             - Override the Docker image to use
 
 ACME provider credentials go in acme.env (gitignored), e.g. CF_Token=xxx
@@ -210,6 +211,7 @@ start)
 
   [ -n "${DPROXY_DOMAIN:-}" ] && docker_args+=( -e "DPROXY_DOMAIN=$DPROXY_DOMAIN" )
   [ -n "${DPROXY_PREFIX:-}" ] && docker_args+=( -e "DPROXY_PREFIX=$DPROXY_PREFIX" )
+  [ -n "${DPROXY_RECONCILE_INTERVAL:-}" ] && docker_args+=( -e "DPROXY_RECONCILE_INTERVAL=$DPROXY_RECONCILE_INTERVAL" )
 
   docker run "${docker_args[@]}" "$image"
   ;;

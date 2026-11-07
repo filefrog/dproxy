@@ -9,6 +9,7 @@ import time
 
 PREFIX   = os.getenv('DPROXY_PREFIX', 'com.huntprod.docker')
 DEBOUNCE = float(os.getenv('DPROXY_DEBOUNCE', '0.5'))
+RECONCILE_INTERVAL = float(os.getenv('DPROXY_RECONCILE_INTERVAL', '60'))
 
 DPROXY_DOMAIN = os.getenv('DPROXY_DOMAIN', '')
 HTTP_PORT     = os.getenv('HTTP_PORT',     '80')
@@ -36,9 +37,11 @@ CONTROL_FILE = os.path.join(STATE_DIR, 'last.control')
 
 TRIGGER_EVENTS = {'start', 'stop', 'die', 'kill', 'pause', 'unpause'}
 
-_timer      = None
-_lock       = threading.Lock()
-_start_time = datetime.datetime.now(datetime.timezone.utc)
+_timer         = None
+_lock          = threading.Lock()
+_reconfig_lock = threading.Lock()
+_last_trigger  = None
+_start_time    = datetime.datetime.now(datetime.timezone.utc)
 
 
 def log(msg):
@@ -49,6 +52,18 @@ def log(msg):
 
 def _now_str():
     return datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+
+
+def _uptime_str():
+    total_s = int((datetime.datetime.now(datetime.timezone.utc) - _start_time).total_seconds())
+    d, rem  = divmod(total_s, 86400)
+    h, rem  = divmod(rem, 3600)
+    m, s    = divmod(rem, 60)
+    if d:
+        return f'{d}d {h}h {m}m'
+    if h:
+        return f'{h}h {m}m'
+    return f'{m}m {s}s'
 
 
 def log_event(msg):
@@ -78,18 +93,8 @@ def _cert_expiry(path=None):
 def write_status():
     os.makedirs(STATE_DIR, exist_ok=True)
 
-    now     = datetime.datetime.now(datetime.timezone.utc)
-    elapsed = now - _start_time
-    total_s = int(elapsed.total_seconds())
-    d, rem  = divmod(total_s, 86400)
-    h, rem  = divmod(rem, 3600)
-    m, s    = divmod(rem, 60)
-    if d:
-        uptime = f'{d}d {h}h {m}m'
-    elif h:
-        uptime = f'{h}h {m}m'
-    else:
-        uptime = f'{m}m {s}s'
+    now    = datetime.datetime.now(datetime.timezone.utc)
+    uptime = _uptime_str()
 
     routes = []
     if os.path.exists(CONTROL_FILE):
@@ -166,26 +171,36 @@ def write_status():
 # --- core ---
 
 def reconfigure():
-    before = os.path.getmtime(CONTROL_FILE) if os.path.exists(CONTROL_FILE) else None
+    """Re-scan running containers and reconcile the nginx route config.
 
-    dump = subprocess.run(['dump-docker'], capture_output=True, text=True)
-    if dump.returncode != 0:
-        log(f'dump-docker error: {dump.stderr.strip()}')
-        return
-    reconf = subprocess.run(['reconfigure-nginx'], input=dump.stdout, text=True)
-    if reconf.returncode != 0:
-        log_event('config validation failed — nginx config not reloaded')
+    Returns True if the active route set changed as a result. Serialized with a
+    lock so the initial scan, event-driven reconfigures, and the periodic
+    reconcile loop can't interleave their dump/validate/reload steps or corrupt
+    the before/after change detection.
+    """
+    with _reconfig_lock:
+        before = os.path.getmtime(CONTROL_FILE) if os.path.exists(CONTROL_FILE) else None
+
+        dump = subprocess.run(['dump-docker'], capture_output=True, text=True)
+        if dump.returncode != 0:
+            log(f'dump-docker error: {dump.stderr.strip()}')
+            return False
+        reconf = subprocess.run(['reconfigure-nginx'], input=dump.stdout, text=True)
+        if reconf.returncode != 0:
+            log_event('config validation failed — nginx config not reloaded')
+            write_status()
+
+        after = os.path.getmtime(CONTROL_FILE) if os.path.exists(CONTROL_FILE) else None
+        changed = before != after
+        if changed:
+            routes = []
+            if os.path.exists(CONTROL_FILE):
+                with open(CONTROL_FILE) as f:
+                    routes = [l.strip() for l in f if l.strip()]
+            log_event(f'routes updated ({len(routes)} active)')
+
         write_status()
-
-    after = os.path.getmtime(CONTROL_FILE) if os.path.exists(CONTROL_FILE) else None
-    if before != after:
-        routes = []
-        if os.path.exists(CONTROL_FILE):
-            with open(CONTROL_FILE) as f:
-                routes = [l.strip() for l in f if l.strip()]
-        log_event(f'routes updated ({len(routes)} active)')
-
-    write_status()
+        return changed
 
 
 def schedule_reconfigure():
@@ -207,10 +222,16 @@ def run_nginx():
 
 
 def watch_events():
+    global _last_trigger
+    # Anchor the first connection to our start time so events that fire between
+    # the initial scan and the stream coming up aren't lost in the gap. On
+    # reconnect, resume from when the stream dropped so the disconnect window is
+    # replayed rather than skipped.
+    since = _start_time.timestamp()
     while True:
         try:
             proc = subprocess.Popen(
-                ['docker', 'events', '--format', '{{json .}}'],
+                ['docker', 'events', '--since', str(since), '--format', '{{json .}}'],
                 stdout=subprocess.PIPE, text=True,
             )
             log('watching docker events')
@@ -230,12 +251,46 @@ def watch_events():
                 if f'{PREFIX}.route' in attrs:
                     cid = event.get('Actor', {}).get('ID', '')[:12]
                     log(f'container {cid} {event["Action"]} — scheduling reconfigure')
+                    _last_trigger = datetime.datetime.now(datetime.timezone.utc)
                     schedule_reconfigure()
             proc.wait()
         except Exception as e:
             log(f'event watcher error: {e}')
+        # Resume replay from now so the reconnect window isn't a blind spot.
+        since = datetime.datetime.now(datetime.timezone.utc).timestamp()
         log('reconnecting to docker events in 5s')
         time.sleep(5)
+
+
+def run_reconcile():
+    """Level-triggered safety net for the edge-triggered event watcher.
+
+    docker events can leave nginx out of sync with reality — a dropped event
+    stream, an event lost to a bad watch trigger, or the boot-time ordering race
+    between the initial scan and the stream coming up — and nothing in the
+    event path corrects it on its own. This loop periodically re-scans and
+    reconciles regardless of events.
+
+    If the reconcile is ever the one to apply a change, the event path missed
+    something, so we log it loudly. Shortly after boot that's almost certainly
+    the harmless ordering race (the uptime makes that obvious); on a
+    long-running proxy it points at a lost event or something worse and is worth
+    investigating. A change applied right after a real event just means we beat
+    its debounce timer to the scan — benign, and suppressed below.
+    """
+    while True:
+        time.sleep(RECONCILE_INTERVAL)
+        if not reconfigure():
+            continue
+        last = _last_trigger
+        if last is not None and \
+           (datetime.datetime.now(datetime.timezone.utc) - last).total_seconds() < DEBOUNCE + 2:
+            continue
+        up = _uptime_str()
+        log(f'WARNING: reconcile loop applied a route change that docker events '
+            f'did not (uptime {up}). If this is not right after boot, an event was '
+            f'missed — dropped stream, bad watch trigger, or worse. Investigate.')
+        log_event(f'reconcile applied a route change unseen by events (uptime {up})')
 
 
 # --- ACME ---
@@ -346,6 +401,7 @@ elif ACME_DOMAIN and ACME_PROVIDER:
 threading.Thread(target=run_nginx, daemon=True).start()
 reconfigure()
 threading.Thread(target=watch_events, daemon=True).start()
+threading.Thread(target=run_reconcile, daemon=True).start()
 
 try:
     while True:

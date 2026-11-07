@@ -378,6 +378,7 @@ Set these before calling `./dproxy start`:
 | `DPROXY_DEFAULT_CERT` | _(unset)_ | Default cert dir name used for routes without a `certificate` label |
 | `DPROXY_DOMAIN` | _(unset)_ | Root domain for short-name label expansion |
 | `DPROXY_PREFIX` | `com.huntprod.docker` | Docker label prefix |
+| `DPROXY_RECONCILE_INTERVAL` | `60` | Seconds between safety-net route reconciles. A background loop re-scans running containers on this interval and corrects nginx if a Docker event was ever missed (dropped event stream, or the boot-time race where containers start before the proxy is watching). If a reconcile ever has to apply a change, it is logged loudly with the current uptime. |
 | `DPROXY_IMAGE` | `filefrog/dproxy` | Image to use |
 
 Running a test instance
