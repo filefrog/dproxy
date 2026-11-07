@@ -25,6 +25,7 @@ ACME_EMAIL           = os.getenv('ACME_EMAIL',     '')
 ACME_CA              = os.getenv('ACME_CA',        'letsencrypt')
 ACME_HOME            = os.getenv('ACME_HOME',      '/var/lib/acme')
 ACME_RENEW_INTERVAL  = int(os.getenv('ACME_RENEW_INTERVAL', str(12 * 3600)))
+ACME_DEBUG           = os.getenv('ACME_DEBUG',     '')
 
 CERTS_DIR    = os.getenv('CERTS_DIR',    '')
 DEFAULT_CERT = os.getenv('DEFAULT_CERT', '')
@@ -295,6 +296,21 @@ def run_reconcile():
 
 # --- ACME ---
 
+def acme_debug_flags():
+    """Extra acme.sh flags for troubleshooting, gated on ACME_DEBUG.
+
+    ACME_DEBUG unset/falsey -> no flags. A digit -> `--debug <n>` (2 is the most
+    verbose and prints the DNS plugin's API calls). Any other truthy value ->
+    plain `--debug`. Always paired with `--log` so a full trace is written to
+    $ACME_HOME/acme.sh.log even on the paths whose stdout we capture.
+    """
+    if not ACME_DEBUG or ACME_DEBUG.lower() in ('0', 'off', 'false', 'no'):
+        return []
+    flags = ['--log']
+    flags += ['--debug', ACME_DEBUG] if ACME_DEBUG.isdigit() else ['--debug']
+    return flags
+
+
 def acme_install():
     """Copy cert from acme.sh state into the paths nginx expects."""
     os.makedirs(os.path.dirname(TLS_CERT), exist_ok=True)
@@ -306,7 +322,7 @@ def acme_install():
         '--key-file',       TLS_KEY,
         '--fullchain-file', TLS_CERT,
         '--reloadcmd',      'reload-nginx',
-    ], capture_output=True, text=True)
+    ] + acme_debug_flags(), capture_output=True, text=True)
     return result.returncode == 0 and os.path.exists(TLS_CERT)
 
 
@@ -323,6 +339,7 @@ def acme_issue():
     ]
     if ACME_EMAIL:
         cmd += ['--accountemail', ACME_EMAIL]
+    cmd += acme_debug_flags()
     result = subprocess.run(cmd)
     if result.returncode != 0:
         log('certificate issuance failed')
@@ -359,7 +376,7 @@ def run_renewal():
         time.sleep(ACME_RENEW_INTERVAL)
         log('running certificate renewal check')
         result = subprocess.run(
-            ['acme.sh', '--renew-all', '--home', ACME_HOME],
+            ['acme.sh', '--renew-all', '--home', ACME_HOME] + acme_debug_flags(),
             capture_output=True, text=True,
         )
         if result.returncode != 0:

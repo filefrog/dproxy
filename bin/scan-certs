@@ -22,7 +22,20 @@ import sys
 CERTS_DIR  = os.getenv('CERTS_DIR',  '')
 ACME_EMAIL = os.getenv('ACME_EMAIL', '')
 ACME_CA    = os.getenv('ACME_CA',    'letsencrypt')
+ACME_DEBUG = os.getenv('ACME_DEBUG', '')
 STATE_DIR  = os.getenv('STATE_DIR',  '/var/run/dproxy')
+
+
+def acme_debug_flags(value):
+    """Extra acme.sh flags for troubleshooting, gated on ACME_DEBUG.
+
+    A digit -> `--debug <n>` (2 is the most verbose and prints the DNS
+    plugin's API calls); any other truthy value -> plain `--debug`. Always
+    paired with `--log` so a trace lands in the per-domain acme/ state dir.
+    """
+    if not value or value.lower() in ('0', 'off', 'false', 'no'):
+        return []
+    return ['--log'] + (['--debug', value] if value.isdigit() else ['--debug'])
 
 
 def log(msg):
@@ -65,6 +78,7 @@ def ensure_cert(domain, cert_dir):
 
     email   = cert_env.get('ACME_EMAIL', ACME_EMAIL)
     ca      = cert_env.get('ACME_CA',    ACME_CA)
+    debug   = cert_env.get('ACME_DEBUG', ACME_DEBUG)
     run_env = {**os.environ, **cert_env}
 
     os.makedirs(acme_home, exist_ok=True)
@@ -81,6 +95,7 @@ def ensure_cert(domain, cert_dir):
         ]
         if email:
             cmd += ['--accountemail', email]
+        cmd += acme_debug_flags(debug)
         result = subprocess.run(cmd, env=run_env)
         if result.returncode != 0:
             log(f'{domain}: certificate issuance failed')
@@ -92,7 +107,7 @@ def ensure_cert(domain, cert_dir):
             'acme.sh', '--renew',
             '-d', f'*.{domain}',
             '--home', acme_home,
-        ], env=run_env, capture_output=True, text=True)
+        ] + acme_debug_flags(debug), env=run_env, capture_output=True, text=True)
         # exit 2 = not due for renewal yet
         if result.returncode not in (0, 2):
             log(f'{domain}: renewal failed: {result.stderr.strip()}')
@@ -107,7 +122,7 @@ def ensure_cert(domain, cert_dir):
         '--key-file',       key_file,
         '--fullchain-file', cert_file,
         '--reloadcmd',      'reload-nginx',
-    ], env=run_env, capture_output=True, text=True)
+    ] + acme_debug_flags(debug), env=run_env, capture_output=True, text=True)
 
     if result.returncode != 0 or not os.path.exists(cert_file):
         log(f'{domain}: cert installation failed: {result.stderr.strip()}')

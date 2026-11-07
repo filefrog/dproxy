@@ -170,6 +170,7 @@ start)
     [ -n "$default_cert" ] && docker_args+=( -e "DEFAULT_CERT=$default_cert" )
     [ -n "${DPROXY_ACME_EMAIL:-}" ] && docker_args+=( -e "ACME_EMAIL=$DPROXY_ACME_EMAIL" )
     [ -n "${DPROXY_ACME_CA:-}"    ] && docker_args+=( -e "ACME_CA=$DPROXY_ACME_CA" )
+    [ -n "${DPROXY_ACME_DEBUG:-}" ] && docker_args+=( -e "ACME_DEBUG=$DPROXY_ACME_DEBUG" )
   elif [ -n "${DPROXY_ACME_DOMAIN:-}" ]; then
     if [ -z "${DPROXY_ACME_PROVIDER:-}" ]; then
       echo >&2 "DPROXY_ACME_PROVIDER is required when DPROXY_ACME_DOMAIN is set"
@@ -185,6 +186,7 @@ start)
     )
     [ -n "${DPROXY_ACME_EMAIL:-}" ] && docker_args+=( -e "ACME_EMAIL=$DPROXY_ACME_EMAIL" )
     [ -n "${DPROXY_ACME_CA:-}"    ] && docker_args+=( -e "ACME_CA=$DPROXY_ACME_CA" )
+    [ -n "${DPROXY_ACME_DEBUG:-}" ] && docker_args+=( -e "ACME_DEBUG=$DPROXY_ACME_DEBUG" )
     [ -f "$PWD/acme.env"          ] && docker_args+=( --env-file "$PWD/acme.env" )
   else
     if   [ -n "${DPROXY_CERT:-}" ] && [ -z "${DPROXY_KEY:-}" ]; then

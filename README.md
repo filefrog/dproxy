@@ -119,6 +119,44 @@ port 80 access and works behind firewalls.
 
    `DPROXY_CERT` / `DPROXY_KEY` are not needed in ACME mode.
 
+**Running the image directly (without the `./dproxy` wrapper):**
+
+The `DPROXY_ACME_*` variables above are read by the `./dproxy` launcher,
+which translates them into the environment the container actually consumes
+and wires up the rest of the run. If you start the image yourself (plain
+`docker run`, Compose, etc.) you set those container-level variables
+directly — they are the *unprefixed* names, and you must also mount the
+state volume, point `TLS_CERT` / `TLS_KEY` at the issued cert, and pass the
+DNS credentials into the container's environment:
+
+```sh
+docker run -d --restart=always --name dproxy \
+  -v /var/run/docker.sock:/var/run/docker.sock:ro \
+  -v "$PWD/acme:/var/lib/acme" \
+  --env-file acme.env \
+  -e ACME_DOMAIN=example.com \
+  -e ACME_PROVIDER=cf \
+  -e ACME_EMAIL=you@example.com \
+  -e TLS_CERT=/var/lib/acme/live/wildcard.crt \
+  -e TLS_KEY=/var/lib/acme/live/wildcard.key \
+  -p 80:80 -p 443:443 \
+  filefrog/dproxy
+```
+
+The launcher does the `DPROXY_ACME_*` → `ACME_*` mapping for you:
+
+| Launcher variable | Container variable |
+|-------------------|--------------------|
+| `DPROXY_ACME_DOMAIN`   | `ACME_DOMAIN`   |
+| `DPROXY_ACME_PROVIDER` | `ACME_PROVIDER` |
+| `DPROXY_ACME_EMAIL`    | `ACME_EMAIL`    |
+| `DPROXY_ACME_CA`       | `ACME_CA`       |
+
+The DNS-provider credentials (`CF_Token`, etc.) are read from the
+container's environment either way — the launcher injects `acme.env` with
+`--env-file`, so running directly you pass `--env-file acme.env` yourself
+(or set the individual `CF_*` variables with `-e`).
+
 Multi-domain certificates (DPROXY_CERTS_DIR)
 --------------------------------------------
 
@@ -374,6 +412,7 @@ Set these before calling `./dproxy start`:
 | `DPROXY_ACME_PROVIDER` | _(unset)_ | DNS provider slug (e.g. `cf`, `aws`, `dgon`) |
 | `DPROXY_ACME_EMAIL` | _(unset)_ | Account email for expiry notifications |
 | `DPROXY_ACME_CA` | `letsencrypt` | ACME certificate authority |
+| `DPROXY_ACME_DEBUG` | _(unset)_ | Troubleshoot issuance: `2` runs acme.sh with `--debug 2` (shows the DNS plugin's API calls) `--log`; a trace is also written to `./acme/acme.sh.log`. Container variable: `ACME_DEBUG`. |
 | `DPROXY_CERTS_DIR` | _(unset)_ | Multi-domain mode: path to directory of per-domain cert dirs |
 | `DPROXY_DEFAULT_CERT` | _(unset)_ | Default cert dir name used for routes without a `certificate` label |
 | `DPROXY_DOMAIN` | _(unset)_ | Root domain for short-name label expansion |
