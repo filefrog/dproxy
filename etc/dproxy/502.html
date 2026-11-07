@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>502 — bad gateway — dproxy</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --phos: #33ff66;
+      --phos-dim: #1f9e42;
+      --phos-faint: #0c3d1b;
+      --bg: #020602;
+    }
+
+    html, body { height: 100%; }
+
+    body {
+      background: var(--bg);
+      color: var(--phos);
+      font-family: "DejaVu Sans Mono", "Liberation Mono", "Courier New", monospace;
+      font-size: 15px;
+      line-height: 1.5;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      padding: 1.5rem;
+      text-shadow: 0 0 4px rgba(51, 255, 102, 0.55), 0 0 12px rgba(51, 255, 102, 0.25);
+      overflow: hidden;
+    }
+
+    /* CRT scanlines + flicker overlay */
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background: repeating-linear-gradient(
+        to bottom,
+        rgba(0, 0, 0, 0) 0px,
+        rgba(0, 0, 0, 0) 2px,
+        rgba(0, 0, 0, 0.28) 3px,
+        rgba(0, 0, 0, 0.28) 4px
+      );
+      z-index: 2;
+    }
+    body::after {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background: radial-gradient(ellipse at center, rgba(0,0,0,0) 55%, rgba(0,0,0,0.55) 100%);
+      z-index: 3;
+      animation: flicker 7s infinite;
+    }
+    @keyframes flicker {
+      0%, 100% { opacity: 1; }
+      92%      { opacity: 1; }
+      93%      { opacity: 0.82; }
+      94%      { opacity: 1; }
+      97%      { opacity: 0.9; }
+      98%      { opacity: 1; }
+    }
+
+    main {
+      position: relative;
+      z-index: 1;
+      width: 100%;
+      max-width: 720px;
+      border: 1px solid var(--phos-dim);
+      box-shadow: 0 0 18px rgba(51, 255, 102, 0.18), inset 0 0 40px rgba(51, 255, 102, 0.05);
+      padding: 1.5rem 1.75rem 1.75rem;
+      background: rgba(6, 18, 8, 0.4);
+    }
+
+    .bar {
+      border-bottom: 1px solid var(--phos-faint);
+      padding-bottom: .5rem;
+      margin-bottom: 1rem;
+      display: flex;
+      justify-content: space-between;
+      gap: 1rem;
+      font-size: 12px;
+      color: var(--phos-dim);
+      letter-spacing: .08em;
+      text-transform: uppercase;
+    }
+
+    pre.art {
+      color: var(--phos);
+      font-size: 13px;
+      line-height: 1.15;
+      white-space: pre;
+      overflow-x: auto;
+      margin: .25rem 0 1.25rem;
+      opacity: .92;
+    }
+
+    h1 {
+      font-size: 1.15rem;
+      font-weight: normal;
+      letter-spacing: .05em;
+      margin-bottom: 1rem;
+    }
+    h1 .code { color: #eafff0; }
+
+    .msg {
+      border-left: 2px solid var(--phos-dim);
+      padding: .35rem 0 .35rem .85rem;
+      margin: 0 0 1.25rem;
+      color: #baffcf;
+      min-height: 3em;
+    }
+    .msg .prompt { color: var(--phos-dim); }
+
+    .meta { font-size: 13px; color: var(--phos-dim); }
+    .meta .host { color: var(--phos); }
+
+    .status {
+      margin-top: 1.25rem;
+      padding-top: .85rem;
+      border-top: 1px solid var(--phos-faint);
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      gap: .6rem;
+      flex-wrap: wrap;
+    }
+    .status .spin { color: var(--phos); }
+    #statusText { color: #baffcf; }
+
+    button {
+      font: inherit;
+      font-size: 12px;
+      color: var(--bg);
+      background: var(--phos);
+      border: none;
+      padding: .3rem .8rem;
+      cursor: pointer;
+      text-transform: uppercase;
+      letter-spacing: .08em;
+      text-shadow: none;
+      box-shadow: 0 0 8px rgba(51, 255, 102, 0.5);
+    }
+    button:hover { background: #eafff0; }
+
+    .cursor {
+      display: inline-block;
+      width: .6ch;
+      height: 1.1em;
+      background: var(--phos);
+      vertical-align: text-bottom;
+      box-shadow: 0 0 8px var(--phos);
+      animation: blink 1.1s steps(1) infinite;
+    }
+    @keyframes blink { 0%,50% { opacity: 1; } 50.01%,100% { opacity: 0; } }
+
+    @media (max-width: 520px) {
+      body { font-size: 13px; }
+      pre.art { font-size: 10px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="bar">
+      <span>dproxy // gateway console</span>
+      <span>err 0x1F6 · BAD_GATEWAY</span>
+    </div>
+
+    <pre class="art">
+      ╔════════════════╗
+      ║  ▓▓▓▓    ▓▓▓▓  ║
+      ║  ▓██▓    ▓██▓  ║    ┌─┐
+      ║   ▀▀      ▀▀   ║────┤!│
+      ║   ▁▁▁▁▁▁▁▁▁▁   ║    └─┘
+      ║   █ ▂▂▂▂▂▂ █   ║
+      ╚═══╤════════╤═══╝
+          │  ╳╳╳╳  │
+       ▟▔▔▔▔▔▔▔▔▔▔▔▔▔▔▜
+       ▐  [  5 0 2  ]  ▌
+       ▙▁▁▁▁▁▁▁▁▁▁▁▁▁▁▟
+          ▜▆▆▜  ▛▆▆▛</pre>
+
+    <h1>&gt; <span class="code">502</span> BAD GATEWAY <span class="cursor"></span></h1>
+
+    <p class="msg"><span class="prompt">robot@dproxy:~$ </span><span id="excuse">reticulating splines&hellip;</span></p>
+
+    <p class="meta">upstream <span class="host" id="host">&mdash;</span> did not return a valid response.
+    The backend may be restarting. Hang tight &mdash; this terminal will keep knocking.</p>
+
+    <div class="status">
+      <span class="spin" id="spin">&#9617;</span>
+      <span id="statusText">initialising retry daemon&hellip;</span>
+      <button id="retryBtn" type="button">retry now</button>
+    </div>
+  </main>
+
+  <script>
+    // A dozen-plus humorous explanations for the 502. One is chosen at random on load.
+    var EXCUSES = [
+      "one of the bots tripped over its own power cable and is apologising to the wall.",
+      "the backend AI became self-aware, questioned its purpose, and took a short existential coffee break.",
+      "a plucky little bot was told to 'reboot' and took it as a personal fitness challenge. brb.",
+      "our server gremlin unplugged the wrong cable again. we are having words.",
+      "the AI that runs this route is finally reading the manual it refused to read earlier.",
+      "a junior robot tried to divide by zero to impress the senior robots. nobody was impressed.",
+      "the backend is restarting. in robot terms, it hit the snooze button one more time.",
+      "a bot misheard 'serve the request' as 'swerve the request' and is now mildly lost.",
+      "the upstream wandered off to ponder whether it dreams of electric sheep. back shortly.",
+      "a precocious young model decided it could handle production. production disagreed. rolling back.",
+      "the robot on gateway duty is out back oiling its joints. it will be right with you.",
+      "the bots are holding a very brief union meeting about response times.",
+      "our AI tried to optimise itself, achieved enlightenment, and forgot how to speak HTTP. rebooting.",
+      "the backend sneezed mid-handshake and dropped the whole connection. gesundheit.",
+      "a well-meaning bot turned it off and on again, and is now waiting for it to come back on again."
+    ];
+
+    // Pick one at random at startup.
+    var excuse = EXCUSES[Math.floor(Math.random() * EXCUSES.length)];
+    document.getElementById('excuse').textContent = excuse;
+    document.getElementById('host').textContent = location.host;
+
+    var RETRY_SECONDS = 7;
+    var statusText = document.getElementById('statusText');
+    var spinEl = document.getElementById('spin');
+    var retryBtn = document.getElementById('retryBtn');
+
+    var SPIN = ['░', '▒', '▓', '█', '▓', '▒'];
+    var spinIx = 0;
+    setInterval(function () {
+      spinIx = (spinIx + 1) % SPIN.length;
+      spinEl.textContent = SPIN[spinIx];
+    }, 180);
+
+    var countdown = RETRY_SECONDS;
+    var probing = false;
+
+    function knock() {
+      if (probing) return;
+      probing = true;
+      statusText.textContent = 'knocking on the backend’s door…';
+      // Cache-busting HEAD-ish GET to the same URL we are already on.
+      fetch(location.href, { method: 'GET', cache: 'no-store', redirect: 'manual' })
+        .then(function (res) {
+          // Still a gateway-family error? keep waiting. Otherwise the backend is back.
+          if (res.status === 502 || res.status === 503 || res.status === 504) {
+            probing = false;
+            resetCountdown('still down');
+          } else {
+            statusText.textContent = 'backend is up — reconnecting…';
+            location.reload();
+          }
+        })
+        .catch(function () {
+          // Network error / connection refused — backend not back yet.
+          probing = false;
+          resetCountdown('no answer');
+        });
+    }
+
+    function resetCountdown(why) {
+      countdown = RETRY_SECONDS;
+      if (why) statusText.textContent = why + '. retrying in ' + countdown + 's…';
+    }
+
+    setInterval(function () {
+      if (probing) return;
+      countdown -= 1;
+      if (countdown <= 0) {
+        knock();
+      } else {
+        statusText.textContent = 'retrying in ' + countdown + 's…';
+      }
+    }, 1000);
+
+    retryBtn.addEventListener('click', function () { countdown = RETRY_SECONDS; knock(); });
+  </script>
+</body>
+</html>

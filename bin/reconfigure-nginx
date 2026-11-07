@@ -141,6 +141,15 @@ server {{
   ssl_certificate_key {route_key};
   include             /etc/nginx/tls.defaults;
 
+  # Serve dproxy's retrying terminal page when the backend is unreachable.
+  # A named location is internal-only, so it never shadows a real backend path.
+  error_page 502 503 504 @dproxy_502;
+  location @dproxy_502 {{
+    root         /etc/dproxy;
+    try_files    /502.html =502;
+    default_type text/html;
+  }}
+
   location / {{
     proxy_pass http://{config['endpoint']};
     include    /etc/nginx/proxy.defaults;

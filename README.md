@@ -448,6 +448,22 @@ a TLS error. To replace it with a custom page:
 -v /path/to/custom.html:/etc/dproxy/404.html:ro
 ```
 
+Backend-down page
+-----------------
+
+When a proxied backend is unreachable — typically because the container
+is restarting — nginx would normally emit a bare `502 Bad Gateway`.
+dproxy instead serves a retro phosphor-green terminal page (sent as
+`502` for `502`/`503`/`504` upstream errors) that **automatically
+retries the requested URL** every few seconds and reloads as soon as the
+backend answers, so a restarting service recovers without the visitor
+touching anything. Each visit shows one of a rotating set of tongue-in-
+cheek explanations. To replace it with a custom page:
+
+```sh
+-v /path/to/custom.html:/etc/dproxy/502.html:ro
+```
+
 Customizing proxy behavior
 --------------------------
 
