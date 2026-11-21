@@ -1,0 +1,171 @@
+#!/usr/bin/python3
+"""Unit tests for per-route reconciliation of certificate and timeout labels.
+
+When several containers share a route:
+
+  * certificate labels MUST agree. A mismatch is fatal to that route — it is
+    dropped (never served with a guessed cert) and an error is logged — while
+    other routes still build.
+  * timeout is reconciled "largest wins", since timeouts are raised for slow
+    workloads and never lowered; the most generous value protects the pool.
+
+Hermetic: SKIP_VALIDATE/SKIP_RELOAD keep it from shelling out to nginx. The
+certificate cases use a fake CERTS_DIR of empty cert/key files so resolve_cert
+treats the named certs as "ready".
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+TOOL = os.path.join(ROOT, 'bin', 'reconfigure-nginx')
+
+failures = []
+
+
+def check(cond, msg):
+    if not cond:
+        failures.append(msg)
+
+
+def run(containers, extra_env):
+    """Run reconfigure-nginx; return (returncode, stdout, routes.conf text)."""
+    workdir = tempfile.mkdtemp(prefix='dproxy-test-')
+    confd = os.path.join(workdir, 'conf.d')
+    run_dir = os.path.join(workdir, 'run')
+
+    env = dict(os.environ)
+    env.update({
+        'NGINX_CONFD':   confd,
+        'STATE_DIR':     run_dir,
+        'DPROXY_DOMAIN': '',
+        'IPV6':          'off',
+        'SKIP_VALIDATE': 'yes',
+        'SKIP_RELOAD':   'yes',
+    })
+    env.update(extra_env)
+
+    stdin = '\n'.join(json.dumps(c) for c in containers) + '\n'
+    proc = subprocess.run([sys.executable, TOOL], input=stdin, env=env,
+                          capture_output=True, text=True)
+    conf_path = os.path.join(confd, 'routes.conf')
+    conf = ''
+    if os.path.exists(conf_path):
+        with open(conf_path) as f:
+            conf = f.read()
+    return proc.returncode, proc.stdout, conf
+
+
+def make_certs_dir(*names):
+    """A CERTS_DIR where each name has a (ready) wildcard.crt / wildcard.key."""
+    d = tempfile.mkdtemp(prefix='dproxy-certs-')
+    for n in names:
+        cdir = os.path.join(d, n)
+        os.makedirs(cdir)
+        for fn in ('wildcard.crt', 'wildcard.key'):
+            open(os.path.join(cdir, fn), 'w').close()
+    return d
+
+
+def test_cert_conflict_is_fatal_to_the_route():
+    certs = make_certs_dir('alpha', 'beta')
+    containers = [
+        {'id': 'aaaa1', 'name': 'web-1',
+         'config': {'route': 'app.example.com', 'port': '8080', 'certificate': 'alpha'}},
+        {'id': 'bbbb2', 'name': 'web-2',
+         'config': {'route': 'app.example.com', 'port': '8081', 'certificate': 'beta'}},
+        # an unrelated, well-formed route must still build despite the conflict above
+        {'id': 'cccc3', 'name': 'api-1',
+         'config': {'route': 'api.example.com', 'port': '9090', 'certificate': 'alpha'}},
+    ]
+    rc, out, conf = run(containers, {'CERTS_DIR': certs})
+
+    check(rc == 0, f'run should still succeed (other routes build), got rc={rc}')
+    check('error: conflicting certificates for route app.example.com' in out,
+          f'expected a conflict error on stdout; got:\n{out}')
+    # the conflicting route must NOT be served at all
+    check('server_name app.example.com;' not in conf,
+          'conflicting route must not emit a server block')
+    check('dproxy_app_example_com_' not in conf,
+          'conflicting route must not emit an upstream')
+    # the clean route is unaffected
+    check('server_name api.example.com;' in conf,
+          'unrelated route should still build')
+
+
+def test_matching_certs_build_normally():
+    certs = make_certs_dir('alpha')
+    containers = [
+        {'id': 'aaaa1', 'name': 'web-1',
+         'config': {'route': 'app.example.com', 'port': '8080', 'certificate': 'alpha'}},
+        {'id': 'bbbb2', 'name': 'web-2',
+         'config': {'route': 'app.example.com', 'port': '8081', 'certificate': 'alpha'}},
+    ]
+    rc, out, conf = run(containers, {'CERTS_DIR': certs})
+    check(rc == 0, f'run should succeed, got rc={rc}')
+    check('error: conflicting certificates' not in out,
+          'agreeing certs must not be reported as a conflict')
+    check('server_name app.example.com;' in conf, 'route should build')
+    check(os.path.join(certs, 'alpha', 'wildcard.crt') in conf,
+          'the agreed cert should be used for the server block')
+    # both backends still pooled
+    check(conf.count('server 127.0.0.1:8080') == 1
+          and conf.count('server 127.0.0.1:8081') == 1,
+          'both backends should be in the upstream')
+
+
+def test_timeout_largest_wins():
+    containers = [
+        {'id': 'aaaa1', 'name': 'web-1',
+         'config': {'route': 'app.example.com', 'port': '8080', 'timeout': '30'}},
+        {'id': 'bbbb2', 'name': 'web-2',
+         'config': {'route': 'app.example.com', 'port': '8081', 'timeout': '90'}},
+        {'id': 'cccc3', 'name': 'web-3',
+         'config': {'route': 'app.example.com', 'port': '8082', 'timeout': '45'}},
+    ]
+    rc, out, conf = run(containers, {})  # no CERTS_DIR: wildcard cert path
+    check(rc == 0, f'run should succeed, got rc={rc}')
+    check('proxy_read_timeout 90s;' in conf,
+          f'largest timeout (90s) should win; got:\n{conf}')
+    check('proxy_send_timeout 90s;' in conf, 'send timeout should match 90s')
+    for smaller in ('30s', '45s'):
+        check(f'proxy_read_timeout {smaller};' not in conf,
+              f'smaller timeout {smaller} must not be emitted')
+
+
+def test_invalid_timeout_ignored_valid_one_wins():
+    containers = [
+        {'id': 'aaaa1', 'name': 'web-1',
+         'config': {'route': 'app.example.com', 'port': '8080', 'timeout': 'banana'}},
+        {'id': 'bbbb2', 'name': 'web-2',
+         'config': {'route': 'app.example.com', 'port': '8081', 'timeout': '60'}},
+    ]
+    rc, out, conf = run(containers, {})
+    check(rc == 0, f'run should succeed, got rc={rc}')
+    check("ignoring invalid timeout 'banana'" in out,
+          f'invalid timeout should warn; got:\n{out}')
+    check('proxy_read_timeout 60s;' in conf,
+          'the valid timeout should still take effect')
+
+
+def main():
+    for t in (test_cert_conflict_is_fatal_to_the_route,
+              test_matching_certs_build_normally,
+              test_timeout_largest_wins,
+              test_invalid_timeout_ignored_valid_one_wins):
+        t()
+
+    if failures:
+        print(f'FAIL ({len(failures)}):')
+        for m in failures:
+            print(f'  - {m}')
+        return 1
+    print('ok - certificate conflicts fatal, timeout largest-wins')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

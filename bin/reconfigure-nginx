@@ -111,12 +111,16 @@ map $http_upgrade $connection_upgrade {
 
     # ------------------------------------------------------------------
     # Phase 1: collect containers, grouped by their final (qualified) route.
-    # Backend-level settings (host/port) accumulate into an upstream pool;
-    # route-level settings (certificate/timeout/header.*) come from the first
-    # container seen for a route — later containers only add a backend, and we
-    # warn if they disagree on a route-level setting.
+    # Backend-level settings (host/port) accumulate into an upstream pool.
+    # Route-level settings are reconciled across the pool:
+    #   - header.*      come from the first container seen for the route;
+    #   - timeout       largest wins (timeouts are raised for slow workloads,
+    #                   never lowered, so the most generous value is safest);
+    #   - certificate   must agree — a mismatch is fatal to the route (phase 2),
+    #                   since a server block can present only one certificate and
+    #                   guessing which to serve risks a TLS mismatch.
     # ------------------------------------------------------------------
-    by_route = {}   # final route -> {backends: [(endpoint, name)], config, owner}
+    by_route = {}   # final route -> {backends, config, owner, timeout, certs}
     order    = []   # first-seen route order, for stable output
 
     for line in sys.stdin:
@@ -134,16 +138,30 @@ map $http_upgrade $connection_upgrade {
       endpoint = f"{config['host'] if 'host' in config else BACKEND_HOST}:{config['port']}"
 
       if route not in by_route:
-        by_route[route] = {'backends': [], 'config': config, 'owner': name}
+        # 'config' holds the first container's labels (used for header.*);
+        # 'timeout' is the running max; 'certs' maps each requested cert label
+        # to the first container that asked for it, so we can detect conflicts.
+        by_route[route] = {'backends': [], 'config': config, 'owner': name,
+                           'timeout': None, 'certs': {}}
         order.append(route)
-      else:
-        owner = by_route[route]
-        for key in ('certificate', 'timeout'):
-          if config.get(key) != owner['config'].get(key):
-            print(f"warning: {name} disagrees with {owner['owner']} on "
-                  f"{key!r} for route {route}; keeping {owner['owner']}'s value")
+      info = by_route[route]
+      info['backends'].append((endpoint, name))
 
-      by_route[route]['backends'].append((endpoint, name))
+      # timeout: largest valid value across the pool wins.
+      raw = config.get('timeout', '').strip()
+      if raw:
+        try:
+          t = int(raw)
+          if t <= 0:
+            raise ValueError()
+          if info['timeout'] is None or t > info['timeout']:
+            info['timeout'] = t
+        except ValueError:
+          print(f'warning: ignoring invalid timeout {raw!r} from {name} for route {route}')
+
+      # certificate: record each requested label (only meaningful with CERTS_DIR).
+      if CERTS_DIR:
+        info['certs'].setdefault(config.get('certificate', DEFAULT_CERT), name)
 
     # ------------------------------------------------------------------
     # Backend-identity map: translate the address nginx actually proxied to
@@ -176,21 +194,20 @@ map $http_upgrade $connection_upgrade {
         if k[:7] == 'header.':
           extras.append(f'add_header {k[7:]} "{config[k]}";')
 
-      timeout = config.get('timeout', '').strip()
-      if timeout:
-        try:
-          t = int(timeout)
-          if t <= 0:
-            raise ValueError()
-          extras.append(f'proxy_read_timeout {t}s;')
-          extras.append(f'proxy_send_timeout {t}s;')
-        except ValueError:
-          print(f'warning: ignoring invalid timeout {timeout!r} for route {route}')
+      if info['timeout'] is not None:
+        extras.append(f'proxy_read_timeout {info["timeout"]}s;')
+        extras.append(f'proxy_send_timeout {info["timeout"]}s;')
 
       extras_block = "\n    ".join(extras)
 
       if CERTS_DIR:
-        cert_name = config.get('certificate', DEFAULT_CERT)
+        certs = info['certs']
+        if len(certs) > 1:
+          detail = ', '.join(f'{n} wants {c or "(default)"!r}' for c, n in certs.items())
+          print(f'error: conflicting certificates for route {route} ({detail}) '
+                f'— refusing to serve it')
+          continue
+        cert_name = next(iter(certs)) if certs else DEFAULT_CERT
         route_cert, route_key = resolve_cert(cert_name)
         if route_cert is None:
           label = cert_name or '(no certificate label)'
