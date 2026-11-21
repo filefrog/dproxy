@@ -2,6 +2,7 @@
 import json
 import os
 import os.path
+import re
 import subprocess
 import sys
 import hashlib
@@ -26,6 +27,12 @@ DPROXY_VERSION   = os.getenv('DPROXY_VERSION',   '3')
 CERTS_DIR        = os.getenv('CERTS_DIR',        '')
 DEFAULT_CERT     = os.getenv('DEFAULT_CERT',     '')
 BIND_ADDR        = os.getenv('BIND_ADDR',        '')
+
+# Passive health-check tuning, applied to every upstream server. nginx ignores
+# these for single-server upstreams (a lone backend is never marked down), so
+# they only take effect once a route actually has a pool of backends.
+HEALTH_MAX_FAILS    = os.getenv('HEALTH_MAX_FAILS',    '3')
+HEALTH_FAIL_TIMEOUT = os.getenv('HEALTH_FAIL_TIMEOUT', '10s')
 
 
 def listen_directives(port, opts=''):
@@ -73,6 +80,18 @@ def default_cert_paths():
         pass
     return TLS_CERT, TLS_KEY
 
+
+def upstream_name(route):
+    """Stable, nginx-safe upstream identifier for a route.
+
+    Sanitize to [A-Za-z0-9_] and append a short hash of the original route so
+    distinct routes that sanitize to the same string (e.g. 'a-b' vs 'a_b')
+    can't collide onto one upstream name.
+    """
+    safe = re.sub(r'[^A-Za-z0-9]', '_', route)
+    h    = hashlib.sha1(route.encode()).hexdigest()[:8]
+    return f'dproxy_{safe}_{h}'
+
 os.makedirs(NGINX_CONFD, exist_ok=True)
 os.makedirs(STATE_DIR,   exist_ok=True)
 
@@ -90,14 +109,69 @@ map $http_upgrade $connection_upgrade {
 }
 ''', file=routes)
 
+    # ------------------------------------------------------------------
+    # Phase 1: collect containers, grouped by their final (qualified) route.
+    # Backend-level settings (host/port) accumulate into an upstream pool;
+    # route-level settings (certificate/timeout/header.*) come from the first
+    # container seen for a route — later containers only add a backend, and we
+    # warn if they disagree on a route-level setting.
+    # ------------------------------------------------------------------
+    by_route = {}   # final route -> {backends: [(endpoint, name)], config, owner}
+    order    = []   # first-seen route order, for stable output
+
     for line in sys.stdin:
       x = json.loads(line)
       id     = x['id']
       name   = x.get('name', id[:12])
       config = x['config']
 
-      extras = []
+      route = config.get('route', '')
+      if DPROXY_DOMAIN and '.' not in route:
+        route = f'{route}.{DPROXY_DOMAIN}'
+      if not route:
+        continue
 
+      endpoint = f"{config['host'] if 'host' in config else BACKEND_HOST}:{config['port']}"
+
+      if route not in by_route:
+        by_route[route] = {'backends': [], 'config': config, 'owner': name}
+        order.append(route)
+      else:
+        owner = by_route[route]
+        for key in ('certificate', 'timeout'):
+          if config.get(key) != owner['config'].get(key):
+            print(f"warning: {name} disagrees with {owner['owner']} on "
+                  f"{key!r} for route {route}; keeping {owner['owner']}'s value")
+
+      by_route[route]['backends'].append((endpoint, name))
+
+    # ------------------------------------------------------------------
+    # Backend-identity map: translate the address nginx actually proxied to
+    # ($upstream_addr) into the container name, so responses can carry an
+    # X-dproxy-Backend header WITHOUT leaking internal IPs — only the name
+    # crosses the wire. The regex anchors on the LAST address in $upstream_addr,
+    # so after a failover (e.g. "10.0.0.1:8080, 10.0.0.2:8080") the header still
+    # names the backend that actually served the request.
+    # ------------------------------------------------------------------
+    print('map $upstream_addr $dproxy_backend {', file=routes)
+    print('  default "-";', file=routes)
+    seen_eps = set()
+    for route in order:
+      for endpoint, bname in by_route[route]['backends']:
+        if endpoint in seen_eps:
+          continue
+        seen_eps.add(endpoint)
+        print(f'  "~(?:^|, ){re.escape(endpoint)}$" "{bname}";', file=routes)
+    print('}', file=routes)
+
+    # ------------------------------------------------------------------
+    # Phase 2: one upstream + one server per route.
+    # ------------------------------------------------------------------
+    for route in order:
+      info   = by_route[route]
+      config = info['config']
+
+      extras = []
       for k in config:
         if k[:7] == 'header.':
           extras.append(f'add_header {k[7:]} "{config[k]}";')
@@ -111,31 +185,34 @@ map $http_upgrade $connection_upgrade {
           extras.append(f'proxy_read_timeout {t}s;')
           extras.append(f'proxy_send_timeout {t}s;')
         except ValueError:
-          print(f'warning: ignoring invalid timeout {timeout!r} for route {config.get("route", "?")}')
+          print(f'warning: ignoring invalid timeout {timeout!r} for route {route}')
 
       extras_block = "\n    ".join(extras)
-
-      route = config.get('route', '')
-      if DPROXY_DOMAIN and '.' not in route:
-        config['route'] = f'{route}.{DPROXY_DOMAIN}'
-
-      config['endpoint'] = f"{config['host'] if 'host' in config else BACKEND_HOST}:{config['port']}"
 
       if CERTS_DIR:
         cert_name = config.get('certificate', DEFAULT_CERT)
         route_cert, route_key = resolve_cert(cert_name)
         if route_cert is None:
           label = cert_name or '(no certificate label)'
-          print(f"warning: cert '{label}' not ready for {config['route']} — skipping route")
+          print(f"warning: cert '{label}' not ready for {route} — skipping route")
           continue
       else:
         route_cert, route_key = TLS_CERT, TLS_KEY
 
-      print(f"https://{config['route']} -> {config['endpoint']} for [{id}]", file=control)
+      upstream  = upstream_name(route)
+      endpoints = ', '.join(ep for ep, _ in info['backends'])
+      print(f"https://{route} -> {endpoints}", file=control)
+
+      print(f'upstream {upstream} {{', file=routes)
+      for endpoint, bname in info['backends']:
+        print(f'  server {endpoint} max_fails={HEALTH_MAX_FAILS} '
+              f'fail_timeout={HEALTH_FAIL_TIMEOUT};  # {bname}', file=routes)
+      print('}', file=routes)
+
       print(f'''
 server {{
   {listen_directives(HTTPS_PORT, 'ssl')}
-  server_name {config['route']};
+  server_name {route};
 
   ssl_certificate     {route_cert};
   ssl_certificate_key {route_key};
@@ -151,12 +228,11 @@ server {{
   }}
 
   location / {{
-    proxy_pass http://{config['endpoint']};
+    proxy_pass http://{upstream};
     include    /etc/nginx/proxy.defaults;
     {extras_block}
-    add_header X-Served-By       "dproxy/{DPROXY_VERSION}" always;
-    add_header X-dproxy-Container "{name}"                  always;
-    add_header X-dproxy-Backend  "{config['endpoint']}"    always;
+    add_header X-Served-By      "dproxy/{DPROXY_VERSION}" always;
+    add_header X-dproxy-Backend "$dproxy_backend"         always;
   }}
 }}
 ''', file=routes)
@@ -203,17 +279,20 @@ else:
     os.rename(cur_routes_file, bak_routes_file)
   os.rename(new_routes_file, cur_routes_file)
 
-  result = subprocess.run(['nginx', '-t'], capture_output=True, text=True)
+  if os.getenv('SKIP_VALIDATE', 'no') == 'yes':
+    print('skipping validation (SKIP_VALIDATE=yes)')
+  else:
+    result = subprocess.run(['nginx', '-t'], capture_output=True, text=True)
 
-  if result.returncode != 0:
-    print('config validation failed — discarding new config, keeping previous')
-    for line in result.stderr.strip().splitlines():
-      print(f'  {line}')
-    os.unlink(cur_routes_file)
-    if os.path.exists(bak_routes_file):
-      os.rename(bak_routes_file, cur_routes_file)
-    os.unlink(new_control_file)
-    sys.exit(1)
+    if result.returncode != 0:
+      print('config validation failed — discarding new config, keeping previous')
+      for line in result.stderr.strip().splitlines():
+        print(f'  {line}')
+      os.unlink(cur_routes_file)
+      if os.path.exists(bak_routes_file):
+        os.rename(bak_routes_file, cur_routes_file)
+      os.unlink(new_control_file)
+      sys.exit(1)
 
   # Validation passed — commit control file and reload.
   if os.path.exists(bak_routes_file):

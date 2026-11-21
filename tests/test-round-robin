@@ -1,0 +1,150 @@
+#!/usr/bin/python3
+"""Unit test for reconfigure-nginx route grouping / round-robin.
+
+Feeds a set of containers through `bin/reconfigure-nginx` and asserts on the
+generated routes.conf:
+
+  * two containers sharing a route collapse into ONE upstream (two health-checked
+    servers) and ONE server block that proxies to that named upstream;
+  * a container on its own route still gets a single-backend named upstream;
+  * the $upstream_addr -> container-name map is emitted with failover-anchored
+    regex keys, and no backend IP appears in a client-facing add_header.
+
+Runs hermetically: SKIP_VALIDATE/SKIP_RELOAD keep it from shelling out to nginx.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+TOOL = os.path.join(ROOT, 'bin', 'reconfigure-nginx')
+
+CONTAINERS = [
+    # two containers, same route -> one upstream pool of two backends
+    {'id': 'aaaa000000001', 'name': 'web-1',
+     'config': {'route': 'app.example.com', 'port': '8080'}},
+    {'id': 'bbbb000000002', 'name': 'web-2',
+     'config': {'route': 'app.example.com', 'host': '10.0.0.9', 'port': '8080'}},
+    # a solo route -> single-backend upstream
+    {'id': 'cccc000000003', 'name': 'api-1',
+     'config': {'route': 'api.example.com', 'port': '9090'}},
+]
+
+failures = []
+
+
+def check(cond, msg):
+    if not cond:
+        failures.append(msg)
+
+
+def main():
+    workdir = tempfile.mkdtemp(prefix='dproxy-test-')
+    confd = os.path.join(workdir, 'conf.d')
+    run   = os.path.join(workdir, 'run')
+
+    env = dict(os.environ)
+    env.update({
+        'NGINX_CONFD':   confd,
+        'STATE_DIR':     run,
+        'DPROXY_DOMAIN': '',          # routes are already fully-qualified
+        'IPV6':          'off',       # keep listen lines simple
+        'CERTS_DIR':     '',          # use TLS_CERT/TLS_KEY, skip cert resolution
+        'SKIP_VALIDATE': 'yes',       # don't shell out to `nginx -t`
+        'SKIP_RELOAD':   'yes',       # don't try to reload a running nginx
+    })
+
+    stdin = '\n'.join(json.dumps(c) for c in CONTAINERS) + '\n'
+    proc = subprocess.run([sys.executable, TOOL], input=stdin, env=env,
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        print(proc.stdout)
+        print(proc.stderr, file=sys.stderr)
+        print(f'FAIL: reconfigure-nginx exited {proc.returncode}')
+        return 1
+
+    with open(os.path.join(confd, 'routes.conf')) as f:
+        conf = f.read()
+    with open(os.path.join(run, 'last.control')) as f:
+        control = f.read()
+
+    # --- one upstream for the shared route, with two health-checked backends ---
+    up_blocks = re.findall(r'upstream (\S+) \{(.*?)\}', conf, re.S)
+    ups = dict(up_blocks)
+    check(len(up_blocks) == 2,
+          f'expected 2 upstream blocks, got {len(up_blocks)}: {list(ups)}')
+
+    app_ups = [n for n in ups if n.startswith('dproxy_app_example_com_')]
+    check(len(app_ups) == 1, f'expected one app upstream, got {app_ups}')
+    if app_ups:
+        body = ups[app_ups[0]]
+        servers = re.findall(r'server (\S+) max_fails=(\S+) fail_timeout=(\S+);', body)
+        check(len(servers) == 2,
+              f'app upstream should have 2 backends, got {servers}')
+        addrs = {s[0] for s in servers}
+        check(addrs == {'127.0.0.1:8080', '10.0.0.9:8080'},
+              f'unexpected backend addresses: {addrs}')
+        for addr, mf, ft in servers:
+            check(mf == '3' and ft == '10s',
+                  f'health params wrong for {addr}: max_fails={mf} fail_timeout={ft}')
+
+    # --- solo route still gets its own single-backend upstream ---
+    api_ups = [n for n in ups if n.startswith('dproxy_api_example_com_')]
+    check(len(api_ups) == 1, f'expected one api upstream, got {api_ups}')
+    if api_ups:
+        check(ups[api_ups[0]].count('server ') == 1,
+              'api upstream should have exactly one backend')
+
+    # --- exactly one server block per route (no duplicate server_name) ---
+    check(conf.count('server_name app.example.com;') == 1,
+          'app.example.com should appear in exactly one server block')
+    check(conf.count('server_name api.example.com;') == 1,
+          'api.example.com should appear in exactly one server block')
+
+    # --- server blocks proxy to the NAMED upstream, not a raw address ---
+    if app_ups:
+        check(f'proxy_pass http://{app_ups[0]};' in conf,
+              'app server should proxy_pass to its named upstream')
+
+    # --- backend-identity map: failover-anchored regex keys -> names ---
+    mapmatch = re.search(r'map \$upstream_addr \$dproxy_backend \{(.*?)\}', conf, re.S)
+    check(mapmatch is not None, 'missing $dproxy_backend map')
+    if mapmatch:
+        mapbody = mapmatch.group(1)
+        check('"~(?:^|, )127\\.0\\.0\\.1:8080$" "web-1";' in mapbody,
+              'map missing failover-anchored entry for web-1')
+        check('"~(?:^|, )10\\.0\\.0\\.9:8080$" "web-2";' in mapbody,
+              'map missing failover-anchored entry for web-2')
+        check('default "-";' in mapbody, 'map missing default label')
+
+    # --- header carries the symbolic backend var, and no IP is leaked to clients ---
+    check('add_header X-dproxy-Backend "$dproxy_backend"' in conf,
+          'X-dproxy-Backend should carry $dproxy_backend')
+    for addr in ('127.0.0.1:8080', '10.0.0.9:8080', '127.0.0.1:9090'):
+        check(f'add_header X-dproxy-Backend "{addr}"' not in conf,
+              f'backend address {addr} must not be sent in an add_header')
+
+    # --- control file: one line per route, listing pooled endpoints ---
+    check('app.example.com -> 127.0.0.1:8080, 10.0.0.9:8080' in control,
+          f'control file missing pooled app route; got:\n{control}')
+    check('api.example.com -> 127.0.0.1:9090' in control,
+          f'control file missing api route; got:\n{control}')
+
+    if failures:
+        print(f'FAIL ({len(failures)}):')
+        for m in failures:
+            print(f'  - {m}')
+        print('\n--- generated routes.conf ---')
+        print(conf)
+        return 1
+
+    print('ok - route grouping, health checks, and backend map all correct')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
