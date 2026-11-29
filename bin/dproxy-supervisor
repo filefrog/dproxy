@@ -10,6 +10,8 @@ import time
 PREFIX   = os.getenv('DPROXY_PREFIX', 'com.huntprod.docker')
 DEBOUNCE = float(os.getenv('DPROXY_DEBOUNCE', '0.5'))
 RECONCILE_INTERVAL = float(os.getenv('DPROXY_RECONCILE_INTERVAL', '60'))
+ROUTES_DIR          = os.getenv('ROUTES_DIR', '/etc/dproxy/routes.d')
+STATIC_POLL_INTERVAL = float(os.getenv('DPROXY_STATIC_POLL_INTERVAL', '2'))
 
 DPROXY_DOMAIN = os.getenv('DPROXY_DOMAIN', '')
 HTTP_PORT     = os.getenv('HTTP_PORT',     '80')
@@ -186,7 +188,16 @@ def reconfigure():
         if dump.returncode != 0:
             log(f'dump-docker error: {dump.stderr.strip()}')
             return False
-        reconf = subprocess.run(['reconfigure-nginx'], input=dump.stdout, text=True)
+        # Static routes are a second producer of the same record stream. Its
+        # stderr (malformed-line warnings) flows to our logs; a failure here
+        # must not sink the container routes, so we append whatever it produced.
+        static = subprocess.run(['dump-static'], capture_output=True, text=True)
+        if static.returncode != 0:
+            log(f'dump-static error: {static.stderr.strip()}')
+        elif static.stderr.strip():
+            log(static.stderr.strip())
+        records = dump.stdout + static.stdout
+        reconf = subprocess.run(['reconfigure-nginx'], input=records, text=True)
         if reconf.returncode != 0:
             log_event('config validation failed — nginx config not reloaded')
             write_status()
@@ -261,6 +272,48 @@ def watch_events():
         since = datetime.datetime.now(datetime.timezone.utc).timestamp()
         log('reconnecting to docker events in 5s')
         time.sleep(5)
+
+
+def _static_sig():
+    """Cheap signature of the static-route files: (name, mtime, size) per file.
+
+    Any add, edit, or removal of a .routes file changes the tuple. Returns ()
+    when ROUTES_DIR is absent (e.g. operator never mounted one) — a stable empty
+    signature that simply never triggers.
+    """
+    sig = []
+    try:
+        for entry in sorted(os.scandir(ROUTES_DIR), key=lambda e: e.name):
+            if entry.is_file() and entry.name.endswith('.routes'):
+                st = entry.stat()
+                sig.append((entry.name, st.st_mtime, st.st_size))
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log(f'static watch error: {e}')
+    return tuple(sig)
+
+
+def watch_static():
+    """Poll ROUTES_DIR for edits to statically-declared routes.
+
+    docker events never fire for a hand-edited routes file, so without this the
+    only thing to pick up a change would be the slow reconcile loop — and when
+    IT applies a change, run_reconcile() cries 'missed event'. Treating a static
+    edit as a first-class trigger here gives near-instant pickup AND keeps that
+    warning meaningful. (`./dproxy route` reconfigures synchronously via exec, so
+    this path is really for hand-edited files.)
+    """
+    global _last_trigger
+    last = _static_sig()
+    while True:
+        time.sleep(STATIC_POLL_INTERVAL)
+        cur = _static_sig()
+        if cur != last:
+            last = cur
+            log('static routes changed — scheduling reconfigure')
+            _last_trigger = datetime.datetime.now(datetime.timezone.utc)
+            schedule_reconfigure()
 
 
 def run_reconcile():
@@ -418,6 +471,7 @@ elif ACME_DOMAIN and ACME_PROVIDER:
 threading.Thread(target=run_nginx, daemon=True).start()
 reconfigure()
 threading.Thread(target=watch_events, daemon=True).start()
+threading.Thread(target=watch_static, daemon=True).start()
 threading.Thread(target=run_reconcile, daemon=True).start()
 
 try:

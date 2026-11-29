@@ -3,6 +3,7 @@
 /tmp
 /acme
 /proxy.defaults
+/routes.d
 acme.env
 __pycache__/
 

@@ -81,6 +81,71 @@ docker run \
   myimage
 ```
 
+Static pass-through routes
+--------------------------
+
+Not every route is a labeled container on this box. Sometimes you need to send
+a hostname to an arbitrary endpoint — another machine, an appliance, a service
+on a port that no dproxy-managed container owns. Rather than parking labels on a
+do-nothing container, declare these routes in a file.
+
+dproxy reads a `routes.d/` directory (created next to `./dproxy` and bind-mounted
+read-only into the container). Every `*.routes` file in it is a whitespace table,
+one route per line:
+
+```
+# routes.d/external.routes
+# HOSTNAME            BACKEND             [key=value ...]
+grafana.example.com   10.0.0.5:3000
+git.lab.net           192.168.1.10:3000   cert=lab.net timeout=120
+api.vendor.io         api.internal:8443   scheme=https sni=api.internal verify=on host_header=api.internal
+```
+
+- **HOSTNAME** — the public name clients connect to. Short names (no dot) expand
+  to `name.$DPROXY_DOMAIN`, exactly like a container's `route` label.
+- **BACKEND** — `host:port` of the upstream, on- or off-box. The port is required.
+- Remaining **key=value** options:
+
+  | Key | Effect |
+  |-----|--------|
+  | `cert=NAME` | cert directory name in `DPROXY_CERTS_DIR` mode (see below) |
+  | `timeout=SECONDS` | `proxy_read_timeout` / `proxy_send_timeout` |
+  | `scheme=https` | proxy to an HTTPS upstream (default `http`) |
+  | `sni=NAME` | SNI / `proxy_ssl_name` for an HTTPS upstream (default: the backend host) |
+  | `verify=on` | verify the upstream's certificate (default `off`) |
+  | `host_header=VALUE` | override the `Host:` sent upstream (default: the client's `$host`) |
+  | `header.X-Foo=bar` | add response header `X-Foo` |
+
+Blank lines and `#` comments are ignored; a malformed line is logged and skipped.
+Static routes flow through the same upstream pooling, health checks, status, and
+control files as container routes — they just come from a different source.
+
+**Managing routes from the CLI:**
+
+```sh
+./dproxy route add grafana.example.com 10.0.0.5:3000 cert=example.com
+./dproxy route add api.example.com  api.internal:8443 scheme=https sni=api.internal
+./dproxy route ls          # list the live static routes
+./dproxy route rm grafana.example.com
+```
+
+`route add`/`rm` edit `routes.d/managed.routes` and reconfigure immediately.
+Hand-maintained `*.routes` files sit alongside it and are picked up automatically
+within a couple of seconds of being edited (or instantly with `./dproxy check`).
+
+**Certificates for static routes.** TLS termination works exactly as it does for
+containers. A route under your wildcard (`anything.example.com` when you hold
+`*.example.com`) needs nothing extra. For a hostname *outside* your wildcard, run
+[multi-domain mode](#multi-domain-certificates-dproxy_certs_dir) — drop a
+`CERTS_DIR/<domain>/acme.env`, then reference it with `cert=<domain>`.
+
+**HTTPS upstreams.** `scheme=https` proxies to a backend that itself speaks TLS.
+dproxy sends SNI (`sni=`, defaulting to the backend host — set it explicitly when
+the backend is an IP) and, by default, does **not** verify the upstream
+certificate (`verify=off`), which suits self-signed or internal endpoints. Set
+`verify=on` to enforce validation against the system CA bundle. When the backend
+virtual-hosts on its own name, `host_header=` sets the `Host:` it receives.
+
 Automatic certificates (ACME / Let's Encrypt)
 ---------------------------------------------
 
@@ -418,6 +483,7 @@ Set these before calling `./dproxy start`:
 | `DPROXY_DOMAIN` | _(unset)_ | Root domain for short-name label expansion |
 | `DPROXY_PREFIX` | `com.huntprod.docker` | Docker label prefix |
 | `DPROXY_RECONCILE_INTERVAL` | `60` | Seconds between safety-net route reconciles. A background loop re-scans running containers on this interval and corrects nginx if a Docker event was ever missed (dropped event stream, or the boot-time race where containers start before the proxy is watching). If a reconcile ever has to apply a change, it is logged loudly with the current uptime. |
+| `DPROXY_ROUTES_DIR` | `./routes.d` | Host directory of static pass-through route tables, bind-mounted read-only into the container |
 | `DPROXY_IMAGE` | `filefrog/dproxy` | Image to use |
 
 Running a test instance
@@ -571,6 +637,9 @@ dproxy commands
 ./dproxy certs    - Issue/renew all certificates now, then reconfigure routes
 ./dproxy check    - Force an immediate reconfigure
 ./dproxy dump     - Raw route JSON from running containers
+./dproxy route ls          - List static pass-through routes
+./dproxy route add H EP ... - Add/replace a static route (EP is host:port)
+./dproxy route rm H        - Remove a managed static route
 ./dproxy reload   - Send nginx a reload signal
 ./dproxy logs [N] - Follow container logs (optional: last N lines)
 ./dproxy nginx    - Run nginx -T (full config dump)

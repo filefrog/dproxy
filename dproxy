@@ -18,6 +18,7 @@ ipv6=${DPROXY_IPV6:-on}
 certs_dir=${DPROXY_CERTS_DIR:-}
 default_cert=${DPROXY_DEFAULT_CERT:-}
 bind_addr=${DPROXY_BIND_ADDR:-}
+routes_dir=${DPROXY_ROUTES_DIR:-$PWD/routes.d}
 
 if [ -n "${DPROXY_BACKEND_HOST:-}" ]; then
   backend_host=$DPROXY_BACKEND_HOST
@@ -62,6 +63,12 @@ The following commands are understood:
   check    - Force an immediate route reconfigure.
   dump     - Dump the raw route JSON from running containers.
 
+  route ls              - List statically-declared pass-through routes.
+  route add HOST EP ... - Add/replace a static route (EP is host:port; extra
+                          key=value options: cert=, timeout=, scheme=https,
+                          sni=, verify=on, host_header=, header.X-Foo=...).
+  route rm HOST         - Remove a managed static route.
+
   stop     - Shuts down the dproxy container.
   start    - Starts up the dproxy container.
   restart  - Shuts down the dproxy container and starts it back up.
@@ -94,6 +101,7 @@ Environment variables (set before calling start):
   DPROXY_DOMAIN            - Root domain; short route labels expand to name.DOMAIN
   DPROXY_PREFIX            - Docker label prefix (default: com.huntprod.docker)
   DPROXY_RECONCILE_INTERVAL - Seconds between safety-net route reconciles (default: 60)
+  DPROXY_ROUTES_DIR        - Host dir of static-route tables (default: ./routes.d)
   DPROXY_IMAGE             - Override the Docker image to use
 
 ACME provider credentials go in acme.env (gitignored), e.g. CF_Token=xxx
@@ -126,6 +134,12 @@ start)
     proxy_defaults >$PWD/proxy.defaults
   fi
 
+  # Static pass-through routes live in this host directory, bind-mounted
+  # read-only below (the host owns the files; the container only reads them).
+  # Created unconditionally so the mount target always exists and `route add`
+  # has somewhere to write.
+  mkdir -p "$routes_dir"
+
   docker stop $name 2>/dev/null || true
   docker rm   $name 2>/dev/null || true
 
@@ -136,6 +150,7 @@ start)
     -l "com.huntprod.docker.local.pwd=$PWD"
     -v /var/run/docker.sock:/var/run/docker.sock:ro
     -v "$PWD/proxy.defaults:/etc/nginx/proxy.defaults:ro"
+    -v "$routes_dir:/etc/dproxy/routes.d:ro"
     -e "HTTP_PORT=$http_port"
     -e "HTTPS_PORT=$https_port"
     -e "BACKEND_HOST=$backend_host"
@@ -223,11 +238,64 @@ list|ls|status)
   ;;
 
 certs)
-  docker exec $name sh -c 'scan-certs && dump-docker | reconfigure-nginx'
+  docker exec $name sh -c 'scan-certs && { dump-docker; dump-static; } | reconfigure-nginx'
   ;;
 
 check)
-  docker exec $name sh -c 'dump-docker | reconfigure-nginx'
+  docker exec $name sh -c '{ dump-docker; dump-static; } | reconfigure-nginx'
+  ;;
+
+route)
+  sub=${2:-ls}
+  managed=$routes_dir/managed.routes
+  case $sub in
+  ls)
+    # Authoritative listing: ask the running container's producer, so what you
+    # see is exactly what feeds nginx (post short-name expansion, skipped bad
+    # lines, and all).
+    docker exec $name dump-static
+    ;;
+  add)
+    host=${3:-}
+    backend=${4:-}
+    if [ -z "$host" ] || [ -z "$backend" ]; then
+      echo >&2 "USAGE: $0 route add <hostname> <host:port> [key=value ...]"
+      echo >&2 "  e.g. $0 route add git.example.com 10.0.0.5:3000 cert=example.com"
+      echo >&2 "       $0 route add api.example.com api.internal:8443 scheme=https sni=api.internal"
+      exit 1
+    fi
+    shift 4
+    mkdir -p "$routes_dir"
+    touch "$managed"
+    # Replace any existing managed line for this exact hostname (field 1).
+    awk -v h="$host" '$1!=h' "$managed" >"$managed.tmp" && mv "$managed.tmp" "$managed"
+    line="$host $backend"
+    [ $# -gt 0 ] && line="$line $*"
+    printf '%s\n' "$line" >>"$managed"
+    echo "added: $line"
+    $0 check
+    ;;
+  rm)
+    host=${3:-}
+    [ -z "$host" ] && { echo >&2 "USAGE: $0 route rm <hostname>"; exit 1; }
+    if [ -f "$managed" ] && awk -v h="$host" '$1==h{f=1} END{exit !f}' "$managed"; then
+      awk -v h="$host" '$1!=h' "$managed" >"$managed.tmp" && mv "$managed.tmp" "$managed"
+      echo "removed: $host"
+    else
+      echo >&2 "no managed route for '$host' in $managed"
+    fi
+    # A hand-maintained file may also declare this host; we never edit those,
+    # so flag it rather than leave the operator wondering why it's still routed.
+    others=$(grep -lE "^[[:space:]]*${host}([[:space:]]|$)" "$routes_dir"/*.routes 2>/dev/null \
+             | grep -vxF "$managed" || true)
+    [ -n "$others" ] && echo >&2 "note: '$host' is also declared in (not touched):" $others
+    $0 check
+    ;;
+  *)
+    echo >&2 "USAGE: $0 route (ls|add|rm) ..."
+    exit 1
+    ;;
+  esac
   ;;
 
 dump)
@@ -251,7 +319,7 @@ logs)
     exec libexec/dproxy-$CMD "$@"
     exit 7
   fi
-  echo >&2 "USAGE: $0 (start|stop|status|certs|check|dump|restart|reload|logs|update|nginx)"
+  echo >&2 "USAGE: $0 (start|stop|status|certs|check|dump|route|restart|reload|logs|update|nginx)"
   exit 1
   ;;
 esac

@@ -1,0 +1,110 @@
+#!/usr/bin/python3
+"""
+Emit route records for statically-declared pass-through routes.
+
+A companion producer to `dump-docker`: both feed the same JSON-lines stream
+into `reconfigure-nginx`, which neither knows nor cares which producer a route
+came from. This one reads a directory of whitespace-table files so hostnames
+can be routed to arbitrary on- or off-box endpoints WITHOUT parking labels on
+a dummy container.
+
+Directory layout (bind-mounted read-only by the operator):
+  ROUTES_DIR/
+    *.routes          # one route per line; files are read in sorted order
+
+Line format:
+  HOSTNAME   HOST:PORT   [key=value ...]
+
+  - HOSTNAME   public name clients connect to. A short name (no dot) expands to
+               name.DPROXY_DOMAIN downstream in reconfigure-nginx, exactly like
+               a container's route label.
+  - HOST:PORT  backend endpoint. PORT is required; HOST may be an IP or name,
+               on- or off-box. Split on the LAST colon so IPv6-free host:port
+               is unambiguous.
+  - key=value  optional per-route settings:
+                 cert=NAME         cert dir name (CERTS_DIR mode); stored as
+                                   'certificate' to match the container label
+                 timeout=SECONDS   proxy read/send timeout
+                 scheme=http|https upstream scheme (default http)
+                 sni=NAME          SNI / proxy_ssl_name for https upstreams
+                 verify=on|off     verify the upstream certificate (default off)
+                 host_header=VALUE Host: header sent upstream (default $host)
+                 header.X-Foo=bar  extra response header (passed through as-is)
+
+  Blank lines and lines beginning with '#' are ignored. A malformed line is
+  reported on stderr and skipped — a single bad entry never aborts the stream.
+"""
+import json
+import os
+import sys
+
+ROUTES_DIR = os.getenv('ROUTES_DIR', '/etc/dproxy/routes.d')
+
+# key= aliases that map onto the record field reconfigure-nginx already knows.
+KEY_ALIASES = {'cert': 'certificate'}
+
+
+def warn(msg):
+    print(f'[dproxy/static] {msg}', file=sys.stderr)
+
+
+def parse_line(line, source, lineno):
+    """Turn one table line into a route record, or None if it should be skipped."""
+    fields = line.split()
+    if len(fields) < 2:
+        warn(f'{source}:{lineno}: expected at least HOSTNAME and HOST:PORT — skipping')
+        return None
+
+    route, endpoint = fields[0], fields[1]
+    if ':' not in endpoint:
+        warn(f'{source}:{lineno}: backend {endpoint!r} must be HOST:PORT — skipping')
+        return None
+    host, port = endpoint.rsplit(':', 1)
+    if not host or not port.isdigit():
+        warn(f'{source}:{lineno}: backend {endpoint!r} must be HOST:PORT with a numeric port — skipping')
+        return None
+
+    config = {'route': route, 'host': host, 'port': port}
+
+    for tok in fields[2:]:
+        if '=' not in tok:
+            warn(f'{source}:{lineno}: ignoring malformed option {tok!r} (expected key=value)')
+            continue
+        key, value = tok.split('=', 1)
+        config[KEY_ALIASES.get(key, key)] = value
+
+    # id carries a 'static:' marker so it never collides with a container id;
+    # name is the bare hostname so the X-dproxy-Backend header stays readable.
+    return {'id': f'static:{route}', 'name': route, 'config': config}
+
+
+def main():
+    if not os.path.isdir(ROUTES_DIR):
+        return 0
+
+    try:
+        entries = sorted(os.scandir(ROUTES_DIR), key=lambda e: e.name)
+    except OSError as e:
+        warn(f'cannot read {ROUTES_DIR}: {e}')
+        return 0
+
+    for entry in entries:
+        if not entry.is_file() or not entry.name.endswith('.routes'):
+            continue
+        try:
+            with open(entry.path) as f:
+                for lineno, raw in enumerate(f, 1):
+                    line = raw.strip()
+                    if not line or line.startswith('#'):
+                        continue
+                    record = parse_line(line, entry.name, lineno)
+                    if record is not None:
+                        print(json.dumps(record))
+        except OSError as e:
+            warn(f'cannot read {entry.path}: {e}')
+
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

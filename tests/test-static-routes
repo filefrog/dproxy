@@ -1,0 +1,154 @@
+#!/usr/bin/python3
+"""Unit test for static pass-through routes.
+
+Two halves, both hermetic (no docker, no nginx):
+
+  1. `bin/dump-static` parses a routes.d directory of whitespace tables into the
+     same JSON record shape `dump-docker` emits — honoring key= options, the
+     cert->certificate alias, '#' comments, and skipping malformed lines.
+
+  2. The records it emits, fed through `bin/reconfigure-nginx`, produce the
+     right nginx: an https route gets proxy_pass https:// plus the proxy_ssl_*
+     directives and a Host override, while a plain route stays byte-for-byte on
+     the original http path with no TLS/Host leakage.
+
+SKIP_VALIDATE/SKIP_RELOAD keep reconfigure-nginx from shelling out to nginx.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+DUMP_STATIC = os.path.join(ROOT, 'bin', 'dump-static')
+RECONFIGURE = os.path.join(ROOT, 'bin', 'reconfigure-nginx')
+
+ROUTES_TABLE = """\
+# a comment, and a blank line follow
+
+grafana.example.com   10.0.0.5:3000      cert=example.com
+api.vendor.io         api.internal:8443  scheme=https sni=api.internal verify=on host_header=api.internal
+plain.example.com     10.0.0.7:8080
+git                   lab.box:3000       timeout=120
+busted-line-no-port   justahost
+"""
+
+failures = []
+
+
+def check(cond, msg):
+    if not cond:
+        failures.append(msg)
+
+
+def records_by_route(stdout):
+    out = {}
+    for line in stdout.splitlines():
+        line = line.strip()
+        if line:
+            r = json.loads(line)
+            out[r['config']['route']] = r
+    return out
+
+
+def test_dump_static():
+    workdir = tempfile.mkdtemp(prefix='dproxy-static-')
+    routes_dir = os.path.join(workdir, 'routes.d')
+    os.makedirs(routes_dir)
+    with open(os.path.join(routes_dir, 'external.routes'), 'w') as f:
+        f.write(ROUTES_TABLE)
+    # A non-.routes file must be ignored entirely.
+    with open(os.path.join(routes_dir, 'notes.txt'), 'w') as f:
+        f.write('should.be.ignored 1.2.3.4:5\n')
+
+    env = {**os.environ, 'ROUTES_DIR': routes_dir}
+    proc = subprocess.run([sys.executable, DUMP_STATIC], env=env,
+                          capture_output=True, text=True)
+    check(proc.returncode == 0, f'dump-static exited {proc.returncode}')
+
+    recs = records_by_route(proc.stdout)
+
+    # four good lines parsed; the port-less line and the .txt file dropped
+    check(set(recs) == {'grafana.example.com', 'api.vendor.io',
+                        'plain.example.com', 'git'},
+          f'unexpected route set: {sorted(recs)}')
+    check('busted-line-no-port' not in recs, 'malformed line should be skipped')
+    check('justahost' in proc.stderr, 'malformed line should warn on stderr')
+    check('should.be.ignored' not in recs, 'non-.routes file must be ignored')
+
+    g = recs.get('grafana.example.com', {}).get('config', {})
+    check(g.get('host') == '10.0.0.5' and g.get('port') == '3000',
+          f'grafana host:port wrong: {g}')
+    check(g.get('certificate') == 'example.com',
+          f"cert= should map to 'certificate': {g}")
+    check('cert' not in g, "raw 'cert' key should not survive the alias")
+
+    a = recs.get('api.vendor.io', {}).get('config', {})
+    check(a.get('scheme') == 'https' and a.get('sni') == 'api.internal'
+          and a.get('verify') == 'on' and a.get('host_header') == 'api.internal',
+          f'api https options wrong: {a}')
+
+    check(recs.get('api.vendor.io', {}).get('name') == 'api.vendor.io',
+          'name should be the bare hostname')
+    check(recs.get('api.vendor.io', {}).get('id') == 'static:api.vendor.io',
+          "id should carry the 'static:' marker")
+
+    return proc.stdout
+
+
+def test_reconfigure(static_stdout):
+    workdir = tempfile.mkdtemp(prefix='dproxy-static-conf-')
+    confd = os.path.join(workdir, 'conf.d')
+    run   = os.path.join(workdir, 'run')
+    env = {**os.environ,
+           'NGINX_CONFD': confd, 'STATE_DIR': run,
+           'DPROXY_DOMAIN': '', 'IPV6': 'off', 'CERTS_DIR': '',
+           'SKIP_VALIDATE': 'yes', 'SKIP_RELOAD': 'yes'}
+    proc = subprocess.run([sys.executable, RECONFIGURE], input=static_stdout,
+                          env=env, capture_output=True, text=True)
+    check(proc.returncode == 0, f'reconfigure-nginx exited {proc.returncode}: {proc.stderr}')
+
+    with open(os.path.join(confd, 'routes.conf')) as f:
+        conf = f.read()
+
+    def server_block(name):
+        m = re.search(r'server \{[^{}]*?server_name ' + re.escape(name) +
+                      r';.*?\n\}', conf, re.S)
+        return m.group(0) if m else ''
+
+    # --- https route: scheme, SNI, verify, trusted CA, Host override ---
+    https = server_block('api.vendor.io')
+    check('proxy_pass https://' in https, 'https route must proxy_pass https://')
+    check('proxy_ssl_server_name on;' in https, 'https route needs proxy_ssl_server_name')
+    check('proxy_ssl_name api.internal;' in https, 'https route needs proxy_ssl_name from sni=')
+    check('proxy_ssl_verify on;' in https, 'verify=on must emit proxy_ssl_verify on')
+    check('proxy_ssl_trusted_certificate' in https,
+          'verify=on must point at a trusted CA bundle')
+    check('proxy_set_header Host api.internal;' in https,
+          'host_header= must override the upstream Host')
+
+    # --- plain route: unchanged http path, no TLS/Host leakage ---
+    plain = server_block('plain.example.com')
+    check('proxy_pass http://' in plain, 'plain route must stay on http')
+    check('proxy_ssl' not in plain, 'plain route must not emit any proxy_ssl_* directive')
+    check('proxy_set_header Host' not in plain,
+          'plain route must not override Host (inherits proxy.defaults)')
+
+
+def main():
+    static_stdout = test_dump_static()
+    test_reconfigure(static_stdout)
+    if failures:
+        print(f'FAIL ({len(failures)}):')
+        for m in failures:
+            print(f'  - {m}')
+        return 1
+    print('ok - static routes parse and render (http unchanged, https complete)')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

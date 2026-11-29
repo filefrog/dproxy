@@ -198,6 +198,15 @@ map $http_upgrade $connection_upgrade {
         extras.append(f'proxy_read_timeout {info["timeout"]}s;')
         extras.append(f'proxy_send_timeout {info["timeout"]}s;')
 
+      # host_header overrides the 'Host: $host' set in proxy.defaults. It is
+      # appended to extras so it lands AFTER the include below, where nginx's
+      # last-directive-wins rule makes it stick. Off-box backends that virtual-
+      # host on their own name need this; container routes omit it and keep the
+      # client-facing Host.
+      host_header = (config.get('host_header') or '').strip()
+      if host_header:
+        extras.append(f'proxy_set_header Host {host_header};')
+
       extras_block = "\n    ".join(extras)
 
       if CERTS_DIR:
@@ -219,6 +228,24 @@ map $http_upgrade $connection_upgrade {
       upstream  = upstream_name(route)
       endpoints = ', '.join(ep for ep, _ in info['backends'])
       print(f"https://{route} -> {endpoints}", file=control)
+
+      # Upstream scheme + TLS. The default (http) reproduces the original
+      # proxy_pass line byte-for-byte; the https branch is only emitted when a
+      # route explicitly opts in, so container routes are unaffected.
+      scheme = (config.get('scheme') or 'http').strip().lower()
+      proxy_lines = [f'proxy_pass {scheme}://{upstream};']
+      if scheme == 'https':
+        # Without an explicit SNI, fall back to the backend host so we never
+        # present the synthetic upstream name (dproxy_...) as the server name.
+        # IP-only backends should set sni= to a real name the backend expects.
+        sni    = (config.get('sni') or config.get('host') or route).strip()
+        verify = (config.get('verify') or '').strip().lower() in ('on', 'yes', 'true', '1')
+        proxy_lines.append('proxy_ssl_server_name on;')
+        proxy_lines.append(f'proxy_ssl_name {sni};')
+        proxy_lines.append(f'proxy_ssl_verify {"on" if verify else "off"};')
+        if verify:
+          proxy_lines.append('proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;')
+      proxy_block = "\n    ".join(proxy_lines)
 
       print(f'upstream {upstream} {{', file=routes)
       for endpoint, bname in info['backends']:
@@ -245,7 +272,7 @@ server {{
   }}
 
   location / {{
-    proxy_pass http://{upstream};
+    {proxy_block}
     include    /etc/nginx/proxy.defaults;
     {extras_block}
     add_header X-Served-By      "dproxy/{DPROXY_VERSION}" always;
