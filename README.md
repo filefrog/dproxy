@@ -527,6 +527,115 @@ DPROXY_PREFIX=int.docker \
   ./dproxy start
 ```
 
+Staging on nonstandard ports (legacy-host rollout)
+--------------------------------------------------
+
+A common migration: a host already runs an older proxy bound to 80/443, and you
+want to roll dproxy onto that box, prove that certificate renewal, routing
+labels, and every backend wire up correctly, and only *then* do a clean
+port-swap cut-over. Stage dproxy on a nonstandard pair (e.g. 8080/8443) next to
+the incumbent, validate end to end, and swap when you're confident.
+
+**Why a nonstandard pair routes just as well as 80/443:**
+
+- **Everything but the public listen ports is port-agnostic.** `DPROXY_HTTP_PORT`
+  / `DPROXY_HTTPS_PORT` drive only nginx's `listen` directives. Route discovery
+  (the Docker socket + `docker events`), `server_name` matching (on Host/SNI),
+  upstream pools, health checks, and per-route certs don't know or care what port
+  the edge listens on.
+- **The HTTP→HTTPS redirect carries the custom port automatically.** On a
+  nonstandard HTTPS port the redirect target becomes
+  `https://$host:8443$request_uri`, so `http://app.example.com:8080/x` lands on
+  `https://app.example.com:8443/x` — no truncated `Location`, no broken rewrite.
+  And the `:PORT` suffix is emitted *only* while the HTTPS port isn't 443, so when
+  you cut back to the standard port it disappears on its own — the cut-over needs
+  no config edit.
+- **Certificate issuance and renewal never touch 80/443.** dproxy uses the ACME
+  DNS-01 challenge (see [Automatic certificates](#automatic-certificates-acme--lets-encrypt)),
+  which proves control through DNS TXT records, not an inbound HTTP challenge. The
+  legacy proxy can keep 80/443 for the entire validation window while dproxy
+  issues and renews real certs on the side.
+
+**1. Start the staged instance.** Give it a distinct `DPROXY_NAME` so it can't
+collide with the incumbent (essential if that's also a dproxy), and point the
+listen ports at the nonstandard pair:
+
+```sh
+DPROXY_NAME=dproxy-stage \
+DPROXY_HTTP_PORT=8080 \
+DPROXY_HTTPS_PORT=8443 \
+DPROXY_DOMAIN=example.com \
+DPROXY_ACME_DOMAIN=example.com \
+DPROXY_ACME_PROVIDER=cf \
+DPROXY_ACME_EMAIL=ops@example.com \
+  ./dproxy start
+```
+
+(with `acme.env` holding the DNS credentials, as in the ACME section). The
+startup port-in-use check keys off the ports you chose, so it won't false-alarm
+on the incumbent's 80/443.
+
+**2. Validate end to end** — because you're off the default ports, put the port
+in your test URLs:
+
+```sh
+# cert presentation + SNI + routing, in one shot:
+curl -vk --resolve app.example.com:8443:127.0.0.1 https://app.example.com:8443/
+
+# redirect correctness — expect 301 to https://app.example.com:8443/… :
+curl -sI --resolve app.example.com:8080:127.0.0.1 http://app.example.com:8080/
+
+./dproxy-stage status   # routes + per-cert expiry + recent events
+./dproxy-stage nginx    # full nginx -T dump to eyeball the generated config
+```
+
+Confirm the routes you expect are present, every cert shows a real expiry, and
+backends answer through the proxy. Any backend that generates **absolute** URLs
+or redirects of its own may emit `:443`/portless links while you're on 8443 —
+that's the app hardcoding the canonical port, not dproxy; those resolve
+themselves at cut-over, but note which apps do it so the final check isn't a
+surprise.
+
+**3. Cut over.** Once the incumbent is stopped and 80/443 are free, restart
+dproxy without the port overrides (or set them explicitly to 80/443):
+
+```sh
+./dproxy-stage stop
+DPROXY_HTTP_PORT=80 DPROXY_HTTPS_PORT=443 \
+DPROXY_DOMAIN=example.com DPROXY_ACME_DOMAIN=example.com \
+DPROXY_ACME_PROVIDER=cf DPROXY_ACME_EMAIL=ops@example.com \
+  ./dproxy start   # drop DPROXY_NAME here if this is now the primary instance
+```
+
+The already-issued certs in `./acme/` (or `DPROXY_CERTS_DIR`) carry straight
+over — no reissue — and because the redirect drops its `:PORT` suffix at 443 the
+routing config is correct with zero label or cert changes.
+
+### Fleet-deployed backends
+
+If this host runs its apps with fleet (the git-native Compose deployer), the
+staging flow needs nothing extra on the app side. Fleet stamps each public
+service with the very `com.huntprod.docker.route` / `com.huntprod.docker.port`
+labels documented under [Routing](#routing) and publishes it on
+`127.0.0.1:<port>`. dproxy reads those same labels, so a staged dproxy on
+8080/8443 running in host-network mode discovers and routes every fleet app on
+the box — letting you validate the whole fleet through `:8443` before touching
+80/443, whatever is terminating TLS on 80/443 today.
+
+Two practical notes:
+
+- **Standing up dproxy as a nonstandard-port edge alongside the existing one.**
+  Because discovery is by label and backends sit on loopback, a dproxy instance
+  on 8080/8443 picks up the same fleet-labeled containers as whatever proxy
+  currently owns 80/443, without disturbing it — so you can trial dproxy against
+  the real backends before deciding to cut over.
+- **Running dproxy itself under Compose/fleet** (rather than the `./dproxy`
+  wrapper): set the *container-level* ports directly — `HTTP_PORT` / `HTTPS_PORT`
+  — alongside the `ACME_*` variables, and publish the matching `-p` mappings. See
+  the "Running the image directly" example under
+  [Automatic certificates](#automatic-certificates-acme--lets-encrypt) for the
+  full container-variable set and the `DPROXY_ACME_*` → `ACME_*` mapping.
+
 Network modes
 -------------
 
