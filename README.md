@@ -527,6 +527,64 @@ DPROXY_PREFIX=int.docker \
   ./dproxy start
 ```
 
+### One dproxy per IP, all on 80/443
+
+On a host with several public IPv4 addresses, or a routed IPv6 /64, you can run a
+separate dproxy for each address — every one on the standard 80/443 — and point
+each hostname's DNS at a single IP. There's no conflict: with `DPROXY_BIND_ADDR`
+set, every `listen` line nginx emits is pinned to that one address
+(`listen 203.0.113.10:443 ssl …;`), and the kernel happily lets two sockets share
+a port as long as each is bound to a distinct, specific, non-wildcard address.
+
+Four rules make this safe:
+
+- **Every instance must set `DPROXY_BIND_ADDR`.** With no bind address, dproxy
+  listens on the *wildcard* (`listen 80;` / `[::]:80`), which collides with every
+  other instance on that port. It's all-or-nothing — one unpinned instance grabs
+  the wildcard and the rest fail to bind.
+- **Unique `DPROXY_NAME` per instance** (it's the container name).
+- **Run each from its own working directory.** `acme/`, `routes.d/`, and
+  `proxy.defaults` are all relative to the directory you launch from, so a
+  per-instance directory keeps ACME state, static routes, and proxy tunables
+  independent.
+- **Pick a label-prefix strategy.** All instances watch the same Docker socket and
+  match containers by label. With a shared `DPROXY_PREFIX` every instance
+  configures every labeled container (harmless if DNS only steers traffic to one
+  IP, but the route exists on all of them). Give each instance a distinct
+  `DPROXY_PREFIX` to partition which containers belong to which IP.
+
+The read-only Docker socket is fine with multiple readers, and all instances reach
+the same `127.0.0.1:PORT` backends without contention.
+
+**IPv6 specifics.** When `DPROXY_BIND_ADDR` is set, dproxy binds exactly one
+address of one family — there is no dual-stack `listen` line, so `DPROXY_IPV6` has
+no effect. A v6-bound instance serves only v6 (and a v4-bound one only v4), which
+suits pointing each hostname at a single A *or* AAAA record. Brackets are added
+for you, so pass the bare address:
+
+```sh
+DPROXY_NAME=dproxy-v6 \
+DPROXY_BIND_ADDR=2001:db8:abcd::10 \
+DPROXY_PREFIX=v6.docker \
+  ./dproxy start
+```
+
+The only extra work is on the host: nginx can bind an address only if the host
+can. Assign the specific addresses to an interface, or — for a routed /64, so you
+don't enumerate thousands of addresses — use AnyIP to make the whole block
+locally bindable:
+
+```sh
+ip -6 route add local 2001:db8:abcd::/64 dev lo
+```
+
+After that the host binds any address in the range, and each instance just pins
+the one it should answer on.
+
+(If you ever need one hostname served on *both* its A and AAAA records, run two
+instances — one bound to the v4, one to the v6 — sharing a `DPROXY_PREFIX` so both
+configure the same routes.)
+
 Staging on nonstandard ports (legacy-host rollout)
 --------------------------------------------------
 
