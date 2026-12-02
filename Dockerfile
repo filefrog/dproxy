@@ -20,7 +20,7 @@ RUN apt-get update \
  && apt-get clean
 COPY --from=netip-cc /build/netip.cc/netip /usr/local/bin/netip
 COPY --from=netip-cc /build/netip.cc/contrib/dns_netip.sh /usr/local/bin/dnsapi/
-ENV DPROXY_VERSION=3
+ENV DPROXY_VERSION=4
 COPY bin /bin
 COPY etc /etc
 COPY opt /opt

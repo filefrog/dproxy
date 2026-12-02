@@ -1,5 +1,5 @@
 IMAGE ?= filefrog/dproxy
-TAG ?= 3
+TAG ?= 4
 
 .PHONY: build latest push test
 
