@@ -27,9 +27,11 @@ container.
 `/etc/nginx/conf.d/routes.conf`, and sends nginx a reload signal if the
 file changed (SHA1 comparison, so it's safe to call in a tight loop).
 
-`/bin/reload-nginx` — scans `/proc/*/cmdline` for the nginx master
-process and sends it SIGHUP. Runs inside the container's own PID
-namespace so the scan is always correct.
+`/bin/reload-nginx` — scans `/proc/[0-9]*/cmdline` for the nginx master
+process and sends it SIGHUP. The glob is restricted to numeric PIDs so
+the scan skips `/proc/self`, whose cmdline is grep's own `nginx: master`
+argument and would otherwise be a false match. Runs inside the
+container's own PID namespace so the scan is always correct.
 
 `/bin/entrypoint` — pre-flight checks (docker socket, TLS certs, port
 availability, DPROXY_DOMAIN hint), then `exec`s into the supervisor.
