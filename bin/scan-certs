@@ -124,8 +124,22 @@ def ensure_cert(domain, cert_dir):
         '--reloadcmd',      'reload-nginx',
     ] + acme_debug_flags(debug), env=run_env, capture_output=True, text=True)
 
-    if result.returncode != 0 or not os.path.exists(cert_file):
+    if result.returncode != 0:
+        # acme.sh writes the cert/key files *before* running --reloadcmd, so a
+        # non-zero exit with the cert already on disk is a reload failure, not a
+        # failed installation. A reload hiccup shouldn't fail the whole domain:
+        # the cert is current, and the next successful reload (reconfigure,
+        # renewal, or container restart) will pick it up.
+        if os.path.exists(cert_file):
+            log(f'{domain}: certificate installed but nginx reload failed: {result.stderr.strip()}')
+            log_event(f'nginx reload failed for {domain} (certificate is installed)')
+            return True
         log(f'{domain}: cert installation failed: {result.stderr.strip()}')
+        log_event(f'cert installation failed for {domain}')
+        return False
+
+    if not os.path.exists(cert_file):
+        log(f'{domain}: cert installation failed (no cert file written)')
         log_event(f'cert installation failed for {domain}')
         return False
 
