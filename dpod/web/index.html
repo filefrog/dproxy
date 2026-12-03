@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>dpod — proof of deployment</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --phos: #33ff66;
+      --phos-dim: #1f9e42;
+      --phos-faint: #0c3d1b;
+      --bg: #020602;
+      --cream: #eafff0;
+      --amber: #ffb347;
+      --red: #ff5a5a;
+      --mono: "DejaVu Sans Mono", "Liberation Mono", "Courier New", monospace;
+    }
+
+    html, body { height: 100%; }
+
+    body {
+      background: var(--bg);
+      color: var(--phos);
+      font-family: var(--mono);
+      font-size: 15px;
+      line-height: 1.5;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      padding: 1.5rem;
+      text-shadow: 0 0 4px rgba(51,255,102,.55), 0 0 12px rgba(51,255,102,.25);
+      overflow-x: hidden;
+    }
+
+    /* CRT scanlines + flicker/vignette, lifted from the 502 console */
+    body::before {
+      content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 20;
+      background: repeating-linear-gradient(to bottom,
+        rgba(0,0,0,0) 0px, rgba(0,0,0,0) 2px,
+        rgba(0,0,0,.28) 3px, rgba(0,0,0,.28) 4px);
+    }
+    body::after {
+      content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 21;
+      background: radial-gradient(ellipse at center, rgba(0,0,0,0) 55%, rgba(0,0,0,.55) 100%);
+      animation: flicker 7s infinite;
+    }
+    @keyframes flicker {
+      0%,100%,92%,94%,98% { opacity: 1; } 93% { opacity: .82; } 97% { opacity: .9; }
+    }
+
+    main {
+      position: relative; z-index: 1;
+      width: 100%; max-width: 760px;
+      border: 1px solid var(--phos-dim);
+      box-shadow: 0 0 18px rgba(51,255,102,.18), inset 0 0 40px rgba(51,255,102,.05);
+      padding: 1.5rem 1.75rem 1.75rem;
+      background: rgba(6,18,8,.4);
+    }
+
+    .bar {
+      border-bottom: 1px solid var(--phos-faint); padding-bottom: .5rem; margin-bottom: 1.1rem;
+      display: flex; justify-content: space-between; gap: 1rem; flex-wrap: wrap;
+      font-size: 12px; color: var(--phos-dim); letter-spacing: .08em; text-transform: uppercase;
+    }
+    .bar .err { color: var(--amber); }
+
+    .cursor {
+      display: inline-block; width: .6ch; height: 1.05em; background: var(--phos);
+      vertical-align: text-bottom; box-shadow: 0 0 8px var(--phos);
+      animation: blink 1.1s steps(1) infinite;
+    }
+    @keyframes blink { 0%,50% { opacity: 1; } 50.01%,100% { opacity: 0; } }
+
+    /* ---------- self-test (concept A) ---------- */
+    .boot { font-size: 13px; line-height: 1.7; margin-bottom: 1rem; min-height: 2.6em; }
+    .boot .prompt { color: var(--phos-dim); }
+    .boot .dim { color: var(--phos-dim); }
+
+    ul.checks { list-style: none; font-size: 13px; line-height: 1.85; }
+    ul.checks li {
+      display: flex; gap: .7rem; align-items: baseline;
+      opacity: 0; transform: translateY(2px); transition: opacity .18s, transform .18s;
+    }
+    ul.checks li.in { opacity: 1; transform: none; }
+    .checks .k { color: var(--phos-dim); min-width: 18ch; letter-spacing: .04em; }
+    .checks .dots { color: var(--phos-faint); flex: 1; overflow: hidden; white-space: nowrap; }
+    .checks .v { color: var(--cream); }
+    .checks .st { white-space: nowrap; }
+    .st.ok   { color: var(--phos); }
+    .st.warn { color: var(--amber); text-shadow: 0 0 6px rgba(255,179,71,.5); }
+    .st.fail { color: var(--red);  text-shadow: 0 0 6px rgba(255,90,90,.5); }
+
+    .verdict {
+      margin-top: 1.2rem; padding: .7rem .9rem; display: flex; align-items: center;
+      gap: .8rem; flex-wrap: wrap; font-size: 13px;
+      border: 1px solid var(--phos-dim); background: rgba(51,255,102,.06);
+      opacity: 0; transition: opacity .3s;
+    }
+    .verdict.in { opacity: 1; }
+    .verdict.warn { border-color: var(--amber); background: rgba(255,179,71,.06); }
+    .verdict .stamp {
+      background: var(--phos); color: var(--bg); padding: .15rem .6rem;
+      letter-spacing: .12em; text-shadow: none; font-size: 12px;
+    }
+    .verdict.warn .stamp { background: var(--amber); }
+    .verdict .host { color: var(--cream); }
+
+    /* ---------- console readout (concept B) ---------- */
+    .console {
+      margin-top: 1.5rem; padding-top: 1.3rem; border-top: 1px solid var(--phos-faint);
+      display: none; grid-template-columns: 1.05fr 1fr; gap: 1.4rem;
+    }
+    .console.in { display: grid; animation: rise .4s ease both; }
+    @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+    @media (max-width: 680px) { .console.in { grid-template-columns: 1fr; } }
+
+    pre.bot { font-size: 12px; line-height: 1.12; white-space: pre; opacity: .95; margin-bottom: 1rem; }
+    .hello {
+      border-left: 2px solid var(--phos-dim); padding: .3rem 0 .3rem .8rem;
+      color: #baffcf; font-size: 12.5px; margin-bottom: 1rem; min-height: 2.6em;
+    }
+    .hello .prompt { color: var(--phos-dim); }
+
+    .lbl { font-size: 11px; letter-spacing: .12em; text-transform: uppercase; color: var(--phos-dim); margin-bottom: .5rem; }
+
+    dl.env { font-size: 12.5px; }
+    dl.env div {
+      display: grid; grid-template-columns: 11ch 1fr; gap: .5rem;
+      padding: .32rem 0; border-bottom: 1px dashed var(--phos-faint);
+    }
+    dl.env dt { color: var(--phos-dim); letter-spacing: .04em; }
+    dl.env dd { color: var(--cream); word-break: break-all; }
+    .pill {
+      display: inline-block; font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase;
+      border: 1px solid var(--phos-dim); color: var(--phos); padding: 0 .4rem; border-radius: 2px; text-shadow: none;
+    }
+    .pill.warn { border-color: var(--amber); color: var(--amber); }
+
+    table.hdrs { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: .3rem; }
+    table.hdrs td { padding: .22rem .4rem; border-bottom: 1px solid var(--phos-faint); vertical-align: top; }
+    table.hdrs td.h { color: var(--phos-dim); white-space: nowrap; }
+    table.hdrs td.val { color: #baffcf; word-break: break-all; }
+
+    .foot {
+      position: relative; z-index: 1; margin-top: 1.2rem; padding-top: .8rem;
+      border-top: 1px solid var(--phos-faint); font-size: 12px; color: var(--phos-dim);
+      display: flex; gap: .6rem; align-items: center; flex-wrap: wrap;
+    }
+    .foot .spin { color: var(--phos); }
+    button.rerun {
+      margin-left: auto; font: inherit; font-size: 11px; text-transform: uppercase; letter-spacing: .08em;
+      color: var(--bg); background: var(--phos); border: none; padding: .28rem .75rem; cursor: pointer;
+      text-shadow: none; box-shadow: 0 0 8px rgba(51,255,102,.45);
+    }
+    button.rerun:hover { background: var(--cream); }
+    button.rerun:focus-visible { outline: 2px solid var(--cream); outline-offset: 2px; }
+
+    @media (max-width: 520px) { body { font-size: 13px; } pre.bot { font-size: 10.5px; } }
+
+    @media (prefers-reduced-motion: reduce) {
+      body::after { animation: none; }
+      .cursor { animation: none; }
+      ul.checks li, .verdict { transition: none; }
+      .console.in { animation: none; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="bar">
+      <span>dpod // deployment self-test</span>
+      <span id="statusCode">P.O.S.T · booting</span>
+    </div>
+
+    <div class="boot" id="boot"><span class="cursor"></span></div>
+
+    <ul class="checks" id="checks"></ul>
+
+    <div class="verdict" id="verdict" hidden>
+      <span class="stamp" id="stamp">PROOF OF DEPLOYMENT</span>
+      <span id="verdictText"></span>
+    </div>
+
+    <section class="console" id="console" aria-label="environment readout">
+      <div>
+        <pre class="bot">      ╔════════════════╗
+      ║  ▓▓▓▓    ▓▓▓▓  ║
+      ║  ▓◉▓▓    ▓▓◉▓  ║    ┌─┐
+      ║   ◝◝      ◜◜   ║────┤✓│
+      ║   ╰────────╯   ║    └─┘
+      ║   █ ▔▔▔▔▔▔ █   ║
+      ╚═══╤════════╤═══╝
+          │ ●●●●●● │
+       ▟▔▔▔▔▔▔▔▔▔▔▔▔▔▔▜
+       ▐   [ DPOD ]   ▌
+       ▙▁▁▁▁▁▁▁▁▁▁▁▁▁▁▟
+          ▜▆▆▜  ▛▆▆▛</pre>
+        <p class="hello"><span class="prompt">dpod@edge:~$ </span><span id="greeting">&mdash;</span></p>
+        <div class="lbl">request headers as received</div>
+        <table class="hdrs"><tbody id="hdrs"></tbody></table>
+      </div>
+      <div>
+        <div class="lbl">environment</div>
+        <dl class="env" id="env"></dl>
+      </div>
+    </section>
+
+    <div class="foot">
+      <span class="spin" id="spin">▓</span>
+      <span id="footText">running self-test&hellip;</span>
+      <button class="rerun" id="rerun" type="button" hidden>re-run checks</button>
+    </div>
+  </main>
+
+  <script>
+  (function () {
+    var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    var ST = { ok: '[✓]', warn: '[~]', fail: '[✗]' };
+
+    var el = function (id) { return document.getElementById(id); };
+    var wait = function (ms) { return new Promise(function (r) { setTimeout(r, reduce ? 0 : ms); }); };
+
+    function dots(n) { return new Array(Math.max(1, n)).join('·'); }
+    function esc(s) { var d = document.createElement('div'); d.textContent = s == null ? '' : s; return d.innerHTML; }
+
+    // tick the CRT spinner continuously
+    var SPIN = ['░','▒','▓','█','▓','▒'], si = 0;
+    setInterval(function () { si = (si + 1) % SPIN.length; el('spin').textContent = SPIN[si]; }, 180);
+
+    // live-ticking uptime once we know the baseline
+    var upBase = 0, upAt = 0;
+    function fmtUp(s) {
+      var h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, c = Math.floor(s) % 60;
+      var p = function (n) { return (n < 10 ? '0' : '') + n; };
+      return p(h) + ':' + p(m) + ':' + p(c);
+    }
+
+    async function typeInto(node, text) {
+      if (reduce) { node.innerHTML = text; return; }
+      node.innerHTML = '';
+      for (var i = 0; i < text.length; i++) {
+        node.innerHTML = text.slice(0, i + 1) + '<span class="cursor"></span>';
+        await wait(12);
+      }
+      node.innerHTML = text;
+    }
+
+    async function run() {
+      // reset for re-runs
+      el('checks').innerHTML = '';
+      el('verdict').hidden = true; el('verdict').classList.remove('in', 'warn');
+      el('console').classList.remove('in');
+      el('rerun').hidden = true;
+      el('statusCode').textContent = 'P.O.S.T · booting';
+      el('statusCode').classList.remove('err');
+      el('footText').textContent = 'running self-test…';
+
+      var rep;
+      try {
+        var res = await fetch('/dpod.json', { cache: 'no-store' });
+        rep = await res.json();
+      } catch (e) {
+        el('boot').innerHTML = '<span class="prompt">dpod@edge:~$ </span>could not reach the self-test endpoint — am i even deployed? <span class="st fail">[✗]</span>';
+        el('footText').textContent = 'self-test unreachable';
+        el('rerun').hidden = false;
+        return;
+      }
+
+      await typeInto(el('boot'),
+        '<span class="prompt">dpod@edge:~$ </span>reticulating deployment… <span class="dim">[ok]</span>');
+      var sub = document.createElement('div');
+      sub.className = 'dim';
+      sub.textContent = 'running proof-of-deployment checks against the edge…';
+      el('boot').appendChild(sub);
+
+      // reveal each check in turn
+      for (var i = 0; i < rep.checks.length; i++) {
+        var c = rep.checks[i];
+        var li = document.createElement('li');
+        li.innerHTML =
+          '<span class="k">' + esc(c.key) + '</span>' +
+          '<span class="dots">' + dots(40) + '</span>' +
+          '<span class="v">' + esc(c.detail) + '</span> ' +
+          '<span class="st ' + esc(c.state) + '">' + (ST[c.state] || '[?]') + '</span>';
+        el('checks').appendChild(li);
+        await wait(90);
+        li.classList.add('in');
+        await wait(260);
+      }
+
+      // verdict
+      var pass = rep.verdict === 'pass';
+      var v = el('verdict');
+      v.hidden = false;
+      v.classList.toggle('warn', !pass);
+      el('stamp').textContent = pass ? 'PROOF OF DEPLOYMENT · PASS' : 'PROOF OF DEPLOYMENT · CHECK';
+      el('verdictText').innerHTML = pass
+        ? 'served by <span class="host">' + esc(rep.container) + '</span> — ' + esc(rep.greeting)
+        : 'reached <span class="host">' + esc(rep.container) + '</span>, but some edge signals are missing — see the amber rows above.';
+      el('statusCode').textContent = pass ? 'status 0x200 · DEPLOYED_OK' : 'status 0x200 · DEPLOYED_WARN';
+      el('statusCode').classList.toggle('err', !pass);
+      await wait(40);
+      v.classList.add('in');
+      await wait(reduce ? 0 : 450);
+
+      // fill + reveal the console
+      el('greeting').textContent = rep.greeting;
+
+      var env = el('env');
+      env.innerHTML = '';
+      var rows = [
+        ['verdict', pass ? '<span class="pill">deployed ok</span>' : '<span class="pill warn">check</span>'],
+        ['route', esc(rep.route)],
+        ['scheme', esc(rep.scheme) + (rep.tls ? ' <span class="pill">tls</span>' : ' <span class="pill warn">no tls</span>')],
+        ['client', esc(rep.client)],
+        ['upstream', esc(rep.upstream)],
+        ['container', esc(rep.container)],
+        ['image', esc(rep.image || '—')],
+        ['uptime', '<span id="up">' + esc(rep.uptime) + '</span>'],
+        ['version', esc(rep.version)],
+        ['edge time', esc(rep.server_time)]
+      ];
+      rows.forEach(function (r) {
+        var d = document.createElement('div');
+        d.innerHTML = '<dt>' + r[0] + '</dt><dd>' + r[1] + '</dd>';
+        env.appendChild(d);
+      });
+
+      var hdrs = el('hdrs');
+      hdrs.innerHTML = '';
+      (rep.headers || []).forEach(function (h) {
+        var tr = document.createElement('tr');
+        tr.innerHTML = '<td class="h">' + esc(h.name) + '</td><td class="val">' + esc(h.value) + '</td>';
+        hdrs.appendChild(tr);
+      });
+
+      upBase = rep.uptime_secs || 0; upAt = Date.now();
+      el('console').classList.add('in');
+      el('footText').textContent = pass ? 'heartbeat ok · all edge signals present' : 'heartbeat ok · some edge signals missing';
+      el('rerun').hidden = false;
+    }
+
+    // tick uptime display
+    setInterval(function () {
+      var up = el('up');
+      if (!up || !upAt) return;
+      up.textContent = fmtUp(upBase + (Date.now() - upAt) / 1000);
+    }, 1000);
+
+    el('rerun').addEventListener('click', run);
+    run();
+  })();
+  </script>
+</body>
+</html>

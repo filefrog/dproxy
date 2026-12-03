@@ -1,15 +1,22 @@
 IMAGE ?= filefrog/dproxy
 TAG ?= 4
 
-.PHONY: build latest push test
+.PHONY: build latest push test dpod dpod-push
 
-build:
+build: dpod
 	docker build -t $(IMAGE):$(TAG) .
 	docker run --rm --entrypoint= $(IMAGE):$(TAG) nginx -v
+
+# dpod (Proof of Deployment) — built alongside dproxy, tagged to match.
+dpod:
+	$(MAKE) -C dpod image VERSION=$(TAG)
+
 latest:
 	docker pull nginx
-push:
+push: dpod-push
 	docker push $(IMAGE):$(TAG)
+dpod-push:
+	$(MAKE) -C dpod push VERSION=$(TAG)
 
 # Hermetic unit tests: every executable tests/test-* script. No nginx/docker needed.
 test:
